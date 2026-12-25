@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { ProviderService } from '../src/main/services/providers';
 import { BridgeManager } from '../src/main/services/mcp';
 import { Store } from '../src/main/db';
+import { nowIso } from '../src/main/util';
 import type { AppSettings } from '../src/shared/contracts';
 import { AgentService } from '../src/main/services/agent';
 import { readdirSync } from 'node:fs';
@@ -66,6 +67,7 @@ describe('live LM Studio + Bridge acceptance', { concurrency: 1 }, () => {
       assert.ok(status, 'Bridge reconnect should return a status');
       assert.ok(status.toolCount > 0, 'Bridge should expose tools');
       assert.ok(status.serverName, 'Bridge should report a server name');
+      bridge.disconnect(created.id);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
@@ -80,11 +82,12 @@ describe('live LM Studio + Bridge acceptance', { concurrency: 1 }, () => {
       await mkdir(createdPath, { recursive: true });
       const db = new Store(join(tmp, 'source-forge.db'));
       const workspaceId = `live-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const workspace: { id: string; name: string; path: string; kind: string } = {
+      const workspace: { id: string; name: string; path: string; kind: string; createdAt: string } = {
         id: workspaceId,
         name,
         path: createdPath,
         kind: 'folder',
+        createdAt: nowIso(),
       };
       db.upsertWorkspace(workspace as any);
       const bridgeSettings: AppSettings = {
@@ -167,6 +170,8 @@ describe('live LM Studio + Bridge acceptance', { concurrency: 1 }, () => {
       const detail = db.getTaskDetail(result.task.id);
       assert.ok(detail, 'getTaskDetail should return detail');
       assert.ok(detail.messages.length > 0, 'task should have messages');
+      agents.stop(result.task.id);
+      bridge.disconnect(workspaceId);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

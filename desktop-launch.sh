@@ -77,4 +77,10 @@ if [ -n "$SUDO_SANDBOX" ]; then
     chmod 4755 "$SUDO_SANDBOX" 2>/dev/null || true
 fi
 
-exec "$ELECTRON_BIN" "$REPO" ${NO_SANDBOX:+--no-sandbox} --disable-dev-server-access
+ELECTRON_ARGS=("$REPO")
+if [ "$NO_SANDBOX" -eq 1 ]; then
+    ELECTRON_ARGS+=(--no-sandbox)
+fi
+ELECTRON_ARGS+=(--disable-dev-server-access)
+
+exec "$ELECTRON_BIN" "${ELECTRON_ARGS[@]}"

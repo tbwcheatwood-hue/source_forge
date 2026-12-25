@@ -171,7 +171,10 @@ source-forge/
 │   │   ├── main.tsx
 │   │   ├── App.tsx
 │   │   └── components/
-│   └── tests/
+├── tests/
+│   ├── e2e-live.ts
+│   ├── providers-smoke.test.ts
+│   └── slack-determinism.test.ts
 └── README.md
 ```
 
@@ -202,10 +205,11 @@ npx tsx --test tests/slack-determinism.test.ts tests/providers-smoke.test.ts
 
 This install gives you a working local launcher and a README that marks screenshot sections as placeholders.
 
+The live acceptance test `tests/e2e-live.ts` passes 4 tests against a real LM Studio model and Tim's MCP Bridge.
+
 The following are not finished yet:
 
 - Real screenshots in `docs/images/`
-- The full live acceptance test against a real LM Studio model and Tim's MCP Bridge
 - A packaged user-local install path beyond the working launcher and `.desktop` entry
 
 Until those are done, this is a buildable local shell with real backend contracts, not a packaged release.
@@ -226,4 +230,4 @@ Until those are done, this is a buildable local shell with real backend contract
 
 ## License
 
-MIT. See `LICENSE`.
+MIT, as declared in `package.json`. The repository does not include a `LICENSE` file yet.
