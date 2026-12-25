@@ -1,0 +1,532 @@
+/** Shared contracts between the Electron main process, preload bridge and React renderer. */
+
+export type ProviderKind = 'lmstudio' | 'temuborg';
+export type TaskMode = 'ask' | 'plan' | 'build';
+export type ThemeMode = 'dark' | 'light' | 'system';
+export type ProjectTemplate = 'empty' | 'vanilla-web' | 'python-cli' | 'node-cli' | 'rust-cli';
+
+export type TaskState =
+  | 'ready'
+  | 'inspecting'
+  | 'planning'
+  | 'executing'
+  | 'waiting_for_approval'
+  | 'running_checks'
+  | 'reconnecting'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+  | 'outcome_unknown';
+
+export const ACTIVE_TASK_STATES: TaskState[] = [
+  'inspecting',
+  'planning',
+  'executing',
+  'waiting_for_approval',
+  'running_checks',
+  'reconnecting',
+];
+
+export interface ProviderConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  contextTokens: number;
+  temperature: number;
+  supportsVision: boolean;
+}
+
+export interface AppSettings {
+  provider: ProviderKind;
+  providers: Record<ProviderKind, ProviderConfig>;
+  bridge: {
+    command: string;
+    /** Operator-controlled: lets Source Forge ask the Bridge to run its write/execute tools. */
+    writeEnabled: boolean;
+    allowedOperations: string[];
+  };
+  agent: {
+    maxIterations: number;
+    maxMinutes: number;
+    maxToolCalls: number;
+    maxOutputTokens: number;
+  };
+  appearance: {
+    theme: ThemeMode;
+  };
+  visionEnabled: boolean;
+  onboardingComplete: boolean;
+}
+
+export interface ConnectionTest {
+  kind: ProviderKind;
+  ok: boolean;
+  reachable: boolean;
+  endpoint: string;
+  localRoute: 'local' | 'loopback-gateway' | 'unknown' | 'remote';
+  latencyMs: number | null;
+  error: string | null;
+  detail: string;
+  checkedAt: string;
+}
+
+export interface ModelInfo {
+  id: string;
+  ownedBy?: string;
+  state?: string;
+  type?: string;
+  capabilities?: string[];
+  contextLength?: number;
+}
+
+export interface ProviderModels {
+  kind: ProviderKind;
+  ok: boolean;
+  endpoint: string;
+  models: ModelInfo[];
+  error: string | null;
+}
+
+export interface ModelCapabilities {
+  provider: ProviderKind;
+  model: string;
+  listed: boolean;
+  completionOk: boolean;
+  toolCallOk: boolean;
+  toolRoundTripOk: boolean;
+  streamingOk: boolean;
+  supportsVision: boolean;
+  /** True only after a live probe, never inferred from a model name or /models listing. */
+  checked: boolean;
+  verifiedAt: string | null;
+  error: string | null;
+  steps: { name: string; ok: boolean; detail: string; ms: number }[];
+}
+
+export interface Workspace {
+  id: string;
+  name: string;
+  path: string;
+  kind: string;
+  hasGit: boolean;
+  gitBranch: string | null;
+  createdAt: string;
+  lastOpenedAt: string;
+}
+
+export interface TreeEntry {
+  path: string;
+  name: string;
+  type: 'file' | 'directory';
+  depth: number;
+  size?: number;
+}
+
+export interface GitStatus {
+  available: boolean;
+  branch: string | null;
+  ahead: number;
+  behind: number;
+  files: { path: string; status: string; staged: boolean }[];
+  error?: string;
+}
+
+export interface GitCommit {
+  hash: string;
+  subject: string;
+  author: string;
+  date: string;
+}
+
+export interface FileContent {
+  path: string;
+  content: string;
+  sha256: string;
+  bytes: number;
+  lines: number;
+  truncated: boolean;
+  binary?: boolean;
+}
+
+export interface SearchResult {
+  path: string;
+  line: number;
+  column: number;
+  preview: string;
+}
+
+export interface SymbolResult {
+  name: string;
+  kind: string;
+  path: string;
+  line: number;
+}
+
+export interface Attachment {
+  id: string;
+  name: string;
+  kind: 'file' | 'image';
+  path?: string;
+  mime?: string;
+  dataUrl?: string;
+  text?: string;
+  bytes: number;
+}
+
+export interface TaskSummary {
+  id: string;
+  workspaceId: string;
+  goal: string;
+  mode: TaskMode;
+  state: TaskState;
+  model: string;
+  provider: ProviderKind;
+  projectRoot: string;
+  baseRevision: string | null;
+  error: string | null;
+  verified: boolean | null;
+  createdAt: string;
+  updatedAt: string;
+  filesChanged: number;
+  openApprovals: number;
+}
+
+export interface ChatMessage {
+  id: string;
+  taskId: string;
+  role: 'user' | 'assistant' | 'system' | 'tool';
+  content: string;
+  toolCallId?: string;
+  toolName?: string;
+  attachments?: Attachment[];
+  createdAt: string;
+}
+
+export type ToolRisk = 'read' | 'write' | 'execute' | 'external';
+
+export interface ToolReceipt {
+  id: string;
+  taskId: string;
+  toolCallId: string;
+  toolName: string;
+  bridgeTool: string | null;
+  argsJson: string;
+  argsHash: string;
+  resultJson: string | null;
+  summary: string;
+  status: 'running' | 'ok' | 'error' | 'denied' | 'pending_approval' | 'unknown';
+  risk: ToolRisk;
+  approvalId: string | null;
+  suspicious: boolean;
+  startedAt: string;
+  finishedAt: string | null;
+  durationMs: number | null;
+  exitCode: number | null;
+  stdout: string | null;
+  stderr: string | null;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  taskId: string;
+  toolCallId: string | null;
+  kind: 'bridge_write' | 'bridge_execute' | 'elicitation' | 'rollback';
+  toolName: string;
+  bridgeTool: string | null;
+  argumentsJson: string;
+  argsHash: string;
+  workspaceId: string;
+  workspacePath: string;
+  summary: string;
+  risk: ToolRisk;
+  files: { path: string; action: string; diff?: string; added?: number; removed?: number }[];
+  command: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+  status: 'pending' | 'approved' | 'denied' | 'expired';
+}
+
+export interface Checkpoint {
+  id: string;
+  taskId: string;
+  workspaceId: string;
+  patchId: string | null;
+  label: string;
+  filesJson: string;
+  createdAt: string;
+}
+
+export interface PatchFile {
+  path: string;
+  action: 'create' | 'update' | 'delete';
+  baseSha256: string | null;
+  newSha256: string | null;
+  oldContent: string;
+  newContent: string;
+  added: number;
+  removed: number;
+}
+
+export interface PatchRecord {
+  id: string;
+  taskId: string;
+  workspaceId: string;
+  checkpointId: string | null;
+  bridgePatchId: string | null;
+  title: string;
+  files: PatchFile[];
+  source: 'agent' | 'user';
+  status: 'proposed' | 'applied' | 'undone' | 'failed';
+  stale: boolean;
+  createdAt: string;
+  appliedAt: string | null;
+  undoneAt: string | null;
+}
+
+export interface TaskDetail {
+  task: TaskSummary;
+  messages: ChatMessage[];
+  receipts: ToolReceipt[];
+  approvals: ApprovalRequest[];
+  patches: PatchRecord[];
+  checkpoints: Checkpoint[];
+  plan: string[];
+}
+
+export interface SendTaskInput {
+  taskId?: string;
+  workspaceId: string;
+  goal: string;
+  mode: TaskMode;
+  attachments?: Attachment[];
+}
+
+export interface SendTaskResult {
+  task: TaskSummary;
+}
+
+export interface BridgeTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  readOnly: boolean;
+  approval: string;
+}
+
+export interface BridgeStatus {
+  state: 'disconnected' | 'connecting' | 'connected' | 'error';
+  workspaceId: string | null;
+  workspacePath: string | null;
+  protocolVersion: string | null;
+  serverName: string | null;
+  serverVersion: string | null;
+  transport: string;
+  toolCount: number;
+  readOnly: boolean | null;
+  codingMode: boolean | null;
+  killSwitch: boolean | null;
+  writeTools: string[];
+  readOnlyTools: string[];
+  elicitationSupported: boolean;
+  sandbox: string | null;
+  error: string | null;
+  checkedAt: string;
+}
+
+export interface AppEvent {
+  type:
+    | 'task:update'
+    | 'task:detail'
+    | 'message:delta'
+    | 'approval:new'
+    | 'approval:resolved'
+    | 'bridge:status'
+    | 'preview:update'
+    | 'file:changed'
+    | 'changes:update'
+    | 'toast'
+    | 'terminal:exit';
+  taskId?: string;
+  workspaceId?: string;
+  detail?: TaskDetail;
+  task?: TaskSummary;
+  messageId?: string;
+  delta?: string;
+  approval?: ApprovalRequest;
+  approvalId?: string;
+  approvalStatus?: ApprovalRequest['status'];
+  status?: BridgeStatus;
+  session?: PreviewSession;
+  paths?: string[];
+  level?: 'info' | 'success' | 'warning' | 'error';
+  message?: string;
+  sessionId?: string;
+  exitCode?: number | null;
+}
+
+export interface PreviewSession {
+  id: string;
+  workspaceId: string;
+  kind: 'web' | 'native' | 'static';
+  title: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  url: string | null;
+  port: number | null;
+  pid: number | null;
+  status: 'starting' | 'running' | 'stopped' | 'failed' | 'exited';
+  exitCode: number | null;
+  startedAt: string;
+  stoppedAt: string | null;
+  logTail: string;
+  error: string | null;
+  detectedFrom: string;
+}
+
+export interface TerminalSession {
+  id: string;
+  workspaceId: string;
+  title: string;
+  cwd: string;
+  pid: number | null;
+  createdAt: string;
+  alive: boolean;
+}
+
+export interface MemoryEntry {
+  id: string;
+  workspaceId: string;
+  kind: 'decision' | 'pattern' | 'command' | 'fix' | 'limitation' | 'rule' | 'note';
+  title: string;
+  content: string;
+  provenance: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ToolchainInfo {
+  id: string;
+  name: string;
+  installed: boolean;
+  version: string | null;
+  operations: string[];
+  verified: boolean;
+  note: string;
+}
+
+export interface Bootstrap {
+  settings: AppSettings;
+  workspaces: Workspace[];
+  activeWorkspace: Workspace | null;
+  tasks: TaskSummary[];
+  bridge: BridgeStatus;
+  modelCapabilities: ModelCapabilities[];
+  toolchains: ToolchainInfo[];
+  appVersion: string;
+  dataDir: string;
+}
+
+export interface MemoryInput {
+  workspaceId: string;
+  kind: MemoryEntry['kind'];
+  title: string;
+  content: string;
+  provenance?: string;
+}
+
+export interface RollbackResult {
+  ok: boolean;
+  status: 'undone' | 'conflict' | 'failed';
+  message: string;
+  files: { path: string; action: 'restored' | 'removed' | 'conflict' | 'failed' }[];
+}
+
+export interface PreviewCommand {
+  label: string;
+  command: string;
+  args: string[];
+  kind: 'web' | 'native';
+  url?: string;
+  detectedFrom: string;
+}
+
+export interface SourceForgeApi {
+  app: {
+    bootstrap(): Promise<Bootstrap>;
+    chooseDirectory(mode: 'open' | 'parent'): Promise<string | null>;
+    chooseImage(): Promise<string | null>;
+    createProject(input: { name: string; parentDir: string; template: ProjectTemplate }): Promise<Workspace>;
+    openWorkspace(path: string): Promise<Workspace>;
+    closeWorkspace(): Promise<void>;
+    windowControl(action: 'minimize' | 'maximize' | 'close'): void;
+  };
+  settings: {
+    update(patch: Record<string, unknown>): Promise<AppSettings>;
+  };
+  providers: {
+    status(kind: ProviderKind): Promise<ConnectionTest>;
+    listModels(kind: ProviderKind): Promise<ProviderModels>;
+    probeModel(kind: ProviderKind, model: string): Promise<ModelCapabilities>;
+    getCapabilities(kind: ProviderKind, model: string): Promise<ModelCapabilities | null>;
+  };
+  bridge: {
+    status(workspaceId?: string): Promise<BridgeStatus>;
+    reconnect(workspaceId?: string): Promise<BridgeStatus>;
+    tools(workspaceId?: string): Promise<BridgeTool[]>;
+  };
+  workspace: {
+    tree(workspaceId: string): Promise<TreeEntry[]>;
+    refresh(workspaceId: string): Promise<Workspace>;
+    gitStatus(workspaceId: string): Promise<GitStatus>;
+    gitDiff(workspaceId: string, path?: string): Promise<string>;
+    gitLog(workspaceId: string): Promise<GitCommit[]>;
+    previewCommands(workspaceId: string): Promise<PreviewCommand[]>;
+  };
+  files: {
+    read(workspaceId: string, path: string): Promise<FileContent>;
+    write(workspaceId: string, path: string, content: string, baseSha256: string | null): Promise<FileContent>;
+    create(workspaceId: string, path: string, kind: 'file' | 'directory'): Promise<void>;
+    rename(workspaceId: string, from: string, to: string): Promise<void>;
+    remove(workspaceId: string, path: string): Promise<void>;
+    search(workspaceId: string, query: string): Promise<SearchResult[]>;
+    symbols(workspaceId: string, query: string): Promise<SymbolResult[]>;
+    attach(workspaceId: string, path: string): Promise<Attachment>;
+  };
+  tasks: {
+    list(workspaceId?: string): Promise<TaskSummary[]>;
+    get(taskId: string): Promise<TaskDetail>;
+    send(input: SendTaskInput): Promise<SendTaskResult>;
+    stop(taskId: string): Promise<void>;
+    pause(taskId: string): Promise<void>;
+    resume(taskId: string): Promise<void>;
+    resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny'; argsHash: string }): Promise<void>;
+    reconcile(taskId: string, action: 'continue' | 'cancel'): Promise<TaskDetail>;
+    remove(taskId: string): Promise<void>;
+  };
+  changes: {
+    list(workspaceId: string): Promise<PatchRecord[]>;
+    rollback(patchId: string): Promise<RollbackResult>;
+  };
+  terminal: {
+    create(input: { workspaceId: string; cwd?: string; title?: string }): Promise<TerminalSession>;
+    write(sessionId: string, data: string): void;
+    resize(sessionId: string, cols: number, rows: number): void;
+    close(sessionId: string): Promise<void>;
+    onData(listener: (event: { sessionId: string; data: string }) => void): () => void;
+    onExit(listener: (event: { sessionId: string; exitCode: number | null }) => void): () => void;
+  };
+  runner: {
+    start(workspaceId: string, commandIndex?: number): Promise<PreviewSession>;
+    stop(workspaceId: string): Promise<void>;
+    status(workspaceId: string): Promise<PreviewSession | null>;
+  };
+  memory: {
+    list(workspaceId: string): Promise<MemoryEntry[]>;
+    add(input: MemoryInput): Promise<MemoryEntry>;
+    update(id: string, patch: { title?: string; content?: string; kind?: MemoryEntry['kind'] }): Promise<MemoryEntry>;
+    remove(id: string): Promise<void>;
+  };
+  onEvent(listener: (event: AppEvent) => void): () => void;
+}
