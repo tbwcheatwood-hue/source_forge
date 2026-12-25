@@ -1,7 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { AppEvent, SourceForgeApi } from './shared/contracts';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 
 function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
   return ipcRenderer.invoke(channel, ...args) as Promise<T>;

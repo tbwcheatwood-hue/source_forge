@@ -31,6 +31,7 @@ await build({
   outfile: outPreload,
   platform: 'node',
   target: 'node20',
+  external: ['electron'],
   define: { global: 'globalThis' },
   logLevel: 'info',
 });

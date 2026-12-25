@@ -5,7 +5,11 @@ import '@fontsource-variable/jetbrains-mono';
 import '@xterm/xterm/css/xterm.css';
 import './styles.css';
 import { App } from './App';
-import { Controller } from './state/useController';
+import { useController } from './state/useController';
 
-const controller: Controller = {} as Controller;
-createRoot(document.getElementById('root')!).render(<App controller={controller} />);
+function Root() {
+  const controller = useController();
+  return <App controller={controller} />;
+}
+
+createRoot(document.getElementById('root')!).render(<Root />);
