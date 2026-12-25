@@ -4,7 +4,7 @@ import { ProviderService } from '../src/main/services/providers';
 import type { AppSettings } from '../src/shared/contracts';
 
 describe('ProviderService defaults', { concurrency: 1 }, () => {
-  it('returns normalized configuration and connection test from the service', async () => {
+  it('status() returns a result object for the configured LM Studio endpoint', async () => {
     const getSettings = (): AppSettings => ({
       provider: 'lmstudio',
       providers: {

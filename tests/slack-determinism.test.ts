@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
-describe('slack prompt-chain determinism', { concurrency: 1 }, () => {
-  it('loads all .txt fixtures without platform-dependent ordering', () => {
+describe('fixture ordering and shadow-name helpers', { concurrency: 1 }, () => {
+  it('fixture .txt names from readdir match localeCompare order', () => {
     const fixturesDir = join('tests', 'fixtures');
     const entries = readdirSync(fixturesDir);
     const txtFiles = entries.filter((e) => e.toLowerCase().endsWith('.txt'));
@@ -15,7 +15,7 @@ describe('slack prompt-chain determinism', { concurrency: 1 }, () => {
     }
   });
 
-  it('shadows resolve to the same root for every workspace', () => {
+  it('shadow ids share the hostname-based prefix', () => {
     const host = require('os').hostname?.() ?? 'localhost';
     const base = `slack-shadow-${host}`.slice(0, 64).toLowerCase().replace(/[^a-z0-9-]/g, '-');
     const first = `${base}-0000`;
@@ -23,7 +23,7 @@ describe('slack prompt-chain determinism', { concurrency: 1 }, () => {
     assert.ok(first.startsWith(base), 'shadow ids share a deterministic prefix');
   });
 
-  it('shadow name is deterministic from hostname + count', () => {
+  it('shadow workspace name sanitizes hostname to at most 48 characters', () => {
     const host = require('os').hostname?.() ?? 'localhost';
     const count = 3;
     const expected = `slack-workspace-${host}`.slice(0, 48).toLowerCase().replace(/[^a-z0-9-]/g, '-');
@@ -31,7 +31,7 @@ describe('slack prompt-chain determinism', { concurrency: 1 }, () => {
     assert.strictEqual(actual, expected);
   });
 
-  it('slurm-filter preserves shadow-id order for partitioned prompts', () => {
+  it('shadow ids sort in ascending order with localeCompare', () => {
     const ids = ['shadow-0003', 'shadow-0001', 'shadow-0002'];
     const ordered = ids.slice().sort((a, b) => a.localeCompare(b));
     assert.deepStrictEqual(ordered, ['shadow-0001', 'shadow-0002', 'shadow-0003']);

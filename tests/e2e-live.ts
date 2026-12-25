@@ -33,7 +33,7 @@ describe('live LM Studio + Bridge acceptance', { concurrency: 1 }, () => {
     assert.ok(models.models.length > 0, 'LM Studio should expose at least one model');
   });
 
-  it('runs a real streaming chat completion and parses tool-call fragments', async () => {
+  it('probes the LM Studio model and reports chat or tool support', async () => {
     const providers = new ProviderService(() => defaultSettings(), () => {});
     const cap = await providers.probeModel('lmstudio', 'liquid/lfm2.5-1.2b');
     assert.ok(cap, 'model probe should return capabilities');

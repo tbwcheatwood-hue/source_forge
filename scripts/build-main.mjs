@@ -1,5 +1,5 @@
 import { build } from 'esbuild';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -10,11 +10,7 @@ const outMain = join(root, 'dist-electron', 'main.cjs');
 const outPreload = join(root, 'dist-electron', 'preload.cjs');
 const outDir = join(root, 'dist-electron');
 
-if (!mkdirSync) mkdirSync(outDir, { recursive: true });
-
-const electronDist = join(root, 'node_modules', 'electron', 'dist');
-const pathTxt = join(electronDist, 'path.txt');
-try { readFileSync(pathTxt); } catch {}
+mkdirSync(outDir, { recursive: true });
 
 await build({
   entryPoints: [join(srcMain, 'index.ts')],
