@@ -573,7 +573,7 @@ export function useController() {
     if (!approval) return;
     setResolvingApproval(true);
     try {
-      await api.tasks.resolveApproval({ approvalId: approval.id, decision, argsHash: approval.argsHash });
+      await api.tasks.resolveApproval({ approvalId: approval.id, decision });
       setPendingApproval(null);
       if (decision === 'deny') toast('info', 'Denied. Nothing was executed.');
     } catch (err) {

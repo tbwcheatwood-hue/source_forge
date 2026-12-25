@@ -501,7 +501,7 @@ export interface SourceForgeApi {
     stop(taskId: string): Promise<void>;
     pause(taskId: string): Promise<void>;
     resume(taskId: string): Promise<void>;
-    resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny'; argsHash: string }): Promise<void>;
+    resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny' }): Promise<void>;
     reconcile(taskId: string, action: 'continue' | 'cancel'): Promise<TaskDetail>;
     remove(taskId: string): Promise<void>;
   };

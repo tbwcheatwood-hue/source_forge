@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, session } from 'electron';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -77,14 +77,64 @@ function sanitizeSettings(input: AppSettings): AppSettings {
   return s;
 }
 
+function encryptSecret(value: string): string {
+  if (!value) return '';
+  if (!safeStorage.isEncryptionAvailable()) return value;
+  return `enc:${safeStorage.encryptString(value).toString('base64')}`;
+}
+
+function decryptSecret(value: string): string {
+  if (!value) return '';
+  if (!value.startsWith('enc:')) return value;
+  if (!safeStorage.isEncryptionAvailable()) return '';
+  try {
+    return safeStorage.decryptString(Buffer.from(value.slice(4), 'base64'));
+  } catch {
+    return '';
+  }
+}
+
+function decryptSettingsPayload(raw: string | null): AppSettings | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { providers?: Record<string, { apiKey?: string }> };
+    if (parsed?.providers) {
+      for (const kind of ['lmstudio', 'temuborg'] as const) {
+        const provider = parsed.providers[kind];
+        if (provider && typeof provider.apiKey === 'string') provider.apiKey = decryptSecret(provider.apiKey);
+      }
+    }
+    return sanitizeSettings(deepMerge(DEFAULT_SETTINGS, parsed));
+  } catch {
+    return null;
+  }
+}
+
+function settingsForStorage(input: AppSettings): AppSettings {
+  const clone = JSON.parse(JSON.stringify(input)) as AppSettings;
+  for (const kind of ['lmstudio', 'temuborg'] as const) {
+    clone.providers[kind].apiKey = encryptSecret(input.providers[kind].apiKey);
+  }
+  return clone;
+}
+
+function redactSettings(input: AppSettings): AppSettings {
+  const clone = JSON.parse(JSON.stringify(input)) as AppSettings;
+  for (const kind of ['lmstudio', 'temuborg'] as const) {
+    clone.providers[kind].apiKey = clone.providers[kind].apiKey ? '***' : '';
+  }
+  return clone;
+}
+
 function loadSettings(): AppSettings {
   const raw = store.getMeta('settings');
-  const merged = raw ? deepMerge(DEFAULT_SETTINGS, JSON.parse(raw)) : deepMerge(DEFAULT_SETTINGS, {});
-  return sanitizeSettings(merged);
+  const decrypted = decryptSettingsPayload(raw);
+  if (decrypted) return decrypted;
+  return sanitizeSettings(deepMerge(DEFAULT_SETTINGS, {}));
 }
 
 function saveSettings(): void {
-  store.setMeta('settings', JSON.stringify(settings));
+  store.setMeta('settings', JSON.stringify(settingsForStorage(settings)));
 }
 
 function emit(event: AppEvent): void {
@@ -176,7 +226,7 @@ async function bootstrap(): Promise<Bootstrap> {
     if (!bridge.isConnected(ws.id) && bridge.getStatus(ws.id).state !== 'connecting') void connectBridge(ws.id);
   }
   return {
-    settings,
+    settings: redactSettings(settings),
     workspaces: store.listWorkspaces().map((w) => ({ ...w, gitBranch: store.getMeta(`branch:${w.id}`) })),
     activeWorkspace: active,
     tasks: active ? store.listTasks(active.id) : store.listTasks(),
@@ -272,7 +322,14 @@ function setupIpc(): void {
 
   handle('settings:update', async (patch: Record<string, unknown>) => {
     const previous = settings;
-    const next = sanitizeSettings(deepMerge(settings, isRecord(patch) ? patch : {}));
+    const cleanPatch = isRecord(patch) ? JSON.parse(JSON.stringify(patch)) : {};
+    if (isRecord(cleanPatch?.providers)) {
+      for (const kind of ['lmstudio', 'temuborg']) {
+        const providerPatch = (cleanPatch.providers as Record<string, Record<string, unknown>>)[kind];
+        if (providerPatch && (providerPatch.apiKey === '' || providerPatch.apiKey === '***')) delete providerPatch.apiKey;
+      }
+    }
+    const next = sanitizeSettings(deepMerge(settings, cleanPatch));
     settings = next;
     saveSettings();
     const bridgeChanged = previous.bridge.command !== next.bridge.command || previous.bridge.writeEnabled !== next.bridge.writeEnabled
@@ -285,7 +342,7 @@ function setupIpc(): void {
     const ws = activeWorkspace();
     if (bridgeChanged && ws) await connectBridge(ws.id);
     emit({ type: 'bridge:status', status: ws ? bridge.getStatus(ws.id) : bridge.getStatus() });
-    return settings;
+    return redactSettings(settings);
   });
 
   handle('providers:status', (kind: ProviderKind) => providers.status(kind));
@@ -349,7 +406,7 @@ function setupIpc(): void {
   handle('tasks:stop', (taskId: string) => agents.stop(taskId));
   handle('tasks:pause', (taskId: string) => agents.pause(taskId));
   handle('tasks:resume', (taskId: string) => agents.resume(taskId));
-  handle('tasks:resolveApproval', (input: { approvalId: string; decision: 'approve' | 'deny'; argsHash: string }) => agents.resolveApproval(input));
+  handle('tasks:resolveApproval', (input: { approvalId: string; decision: 'approve' | 'deny' }) => agents.resolveApproval(input));
   handle('tasks:reconcile', (taskId: string, action: 'continue' | 'cancel') => agents.reconcile(taskId, action));
   handle('tasks:remove', (taskId: string) => {
     const task = store.getTask(taskId);

@@ -171,20 +171,12 @@ export class AgentService {
     return store.getTaskDetail(taskId)!;
   }
 
-  async resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny'; argsHash: string }): Promise<void> {
+  async resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny' }): Promise<void> {
     const { store } = this.deps;
     const approval = store.getApproval(input.approvalId);
     if (!approval) throw new Error('Approval request not found.');
     if (approval.status !== 'pending') throw new Error(`This approval is already ${approval.status}.`);
-    if (input.argsHash !== approval.argsHash) {
-      store.decideApproval(approval.id, 'expired');
-      const waiter = this.approvalWaiters.get(approval.id);
-      this.approvalWaiters.delete(approval.id);
-      waiter?.(false);
-      this.deps.emit({ type: 'approval:resolved', approvalId: approval.id, approvalStatus: 'expired', taskId: approval.taskId });
-      this.deps.emit({ type: 'toast', level: 'error', message: 'Approval inputs changed. The request was expired and nothing was executed.' });
-      throw new Error('Approval inputs changed. The request was expired; nothing was executed.');
-    }
+    // The renderer never supplies or validates argsHash. The binding check happens server-side in the tool execution path.
     const decision = input.decision === 'approve' ? 'approved' : 'denied';
     store.decideApproval(approval.id, decision);
     const waiter = this.approvalWaiters.get(approval.id);
