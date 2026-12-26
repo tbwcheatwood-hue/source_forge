@@ -12,7 +12,7 @@ import { useDialogFocus } from './components/useDialogFocus';
 import { useController, type Controller, type MainTab } from './state/useController';
 
 import type { AppSettings, MemoryEntry, ProviderConfig, ProviderKind, Workspace } from '../shared/contracts';
-import { providerLabel, SUPPORTED_OPERATIONS } from '../shared/defaults';
+import { DEFAULT_SETTINGS, providerLabel, SUPPORTED_OPERATIONS } from '../shared/defaults';
 import { capIsToolReady, capLabel, cleanError } from './lib';
 
 interface AppProps {
@@ -111,7 +111,7 @@ export function App({ controller }: AppProps) {
           </nav>
           <div className="main-body">
             <section className={`panel ${tab === 'preview' ? 'active' : 'inactive'}`} role="tabpanel" aria-label="Preview">
-              <PanelBoundary label="Preview"><PreviewPanel ctrl={controller} active={tab === 'preview'} /></PanelBoundary>
+              <PanelBoundary label="Preview"><PreviewPanel key={workspace?.id ?? 'none'} ctrl={controller} active={tab === 'preview'} /></PanelBoundary>
             </section>
             <section className={`panel ${tab === 'code' ? 'active' : 'inactive'}`} role="tabpanel" aria-label="Code">
               <PanelBoundary label="Code"><CodePanel ctrl={controller} active={tab === 'code'} theme={theme} /></PanelBoundary>
@@ -120,7 +120,7 @@ export function App({ controller }: AppProps) {
               <PanelBoundary label="Changes"><ChangesPanel ctrl={controller} active={tab === 'changes'} /></PanelBoundary>
             </section>
             <section className={`panel ${tab === 'terminal' ? 'active' : 'inactive'}`} role="tabpanel" aria-label="Terminal">
-              <PanelBoundary label="Terminal"><TerminalPanel ctrl={controller} active={tab === 'terminal'} theme={theme} /></PanelBoundary>
+              <PanelBoundary label="Terminal"><TerminalPanel key={workspace?.id ?? 'none'} ctrl={controller} active={tab === 'terminal'} theme={theme} /></PanelBoundary>
             </section>
           </div>
         </main>
@@ -228,7 +228,7 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
         },
         bridge: { ...draft.bridge, allowedOperations: [...draft.bridge.allowedOperations] },
         agent: { ...draft.agent },
-        subagents: { ...(draft.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }) },
+        subagents: { ...(draft.subagents ?? DEFAULT_SETTINGS.subagents) },
         appearance: { ...draft.appearance },
         visionEnabled: Boolean(draft.visionEnabled),
       };
@@ -596,7 +596,7 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
                   <input
                     type="checkbox"
                     checked={draft.subagents?.enabled ?? false}
-                    onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }), enabled: e.target.checked }; })}
+                    onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? DEFAULT_SETTINGS.subagents), enabled: e.target.checked }; })}
                   />
                   <span>Enable specialist agents <strong>{draft.subagents?.enabled ? 'ON' : 'OFF'}</strong></span>
                 </label>
@@ -611,7 +611,7 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
                         min={1}
                         max={3}
                         value={draft.subagents?.maxConcurrent ?? 1}
-                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }), maxConcurrent: Number(e.target.value) }; })}
+                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? DEFAULT_SETTINGS.subagents), maxConcurrent: Number(e.target.value) }; })}
                       />
                     </label>
                     <label className="field-col">
@@ -621,7 +621,7 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
                         min={1}
                         max={8}
                         value={draft.subagents?.maxSteps ?? 6}
-                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }), maxSteps: Number(e.target.value) }; })}
+                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? DEFAULT_SETTINGS.subagents), maxSteps: Number(e.target.value) }; })}
                       />
                     </label>
                     <label className="field-col">
@@ -632,7 +632,7 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
                         max={600000}
                         step={5000}
                         value={draft.subagents?.timeoutMs ?? 90000}
-                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }), timeoutMs: Number(e.target.value) }; })}
+                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? DEFAULT_SETTINGS.subagents), timeoutMs: Number(e.target.value) }; })}
                       />
                     </label>
                     <label className="field-col">
@@ -643,7 +643,7 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
                         max={4000}
                         step={100}
                         value={draft.subagents?.returnBudgetTokens ?? 700}
-                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }), returnBudgetTokens: Number(e.target.value) }; })}
+                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? DEFAULT_SETTINGS.subagents), returnBudgetTokens: Number(e.target.value) }; })}
                       />
                     </label>
                   </div>

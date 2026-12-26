@@ -99,8 +99,7 @@ export function summarizeProjectConfig(workspace: Pick<Workspace, 'path'>): Proj
   return loadProjectConfig(workspace).summary;
 }
 
-export function defaultApprovalRules(workspace: Pick<Workspace, 'path'> | null | undefined): ApprovalRules {
-  if (!workspace) return { ...EMPTY_RULES, autoApproveWriteDirs: [] };
-  const presets = loadProjectConfig(workspace).summary.approvalPresets;
-  return { autoApproveReadOnlyShell: presets.autoApproveReadOnlyShell, autoApproveWriteDirs: [...presets.autoApproveWriteDirs] };
+/** Default rules are empty. Repository approval presets are display-only suggestions until the operator saves rules. */
+export function defaultApprovalRules(_workspace?: Pick<Workspace, 'path'> | null): ApprovalRules {
+  return { ...EMPTY_RULES, autoApproveWriteDirs: [] };
 }

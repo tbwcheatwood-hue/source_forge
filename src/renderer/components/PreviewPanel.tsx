@@ -147,10 +147,13 @@ export function PreviewPanel({ ctrl, active }: { ctrl: Controller; active: boole
       /* webview not ready */
     }
   };
-  const openWindow = () => {
-    if (preview?.url) {
-      const opened = window.open(preview.url, '_blank');
-      if (!opened) toast('warning', 'The preview window was blocked. Press Open window again.');
+  const openWindow = async () => {
+    if (!preview?.url) return;
+    try {
+      const opened = await ctrl.api.app.openPreviewWindow(preview.url);
+      if (!opened) toast('warning', 'The preview window could not open. Check that the preview URL is local.');
+    } catch (err) {
+      toast('error', err instanceof Error ? err.message : String(err));
     }
   };
 

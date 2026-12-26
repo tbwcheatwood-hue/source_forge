@@ -4,7 +4,7 @@ import { newId, nowIso, redactSecrets, sha256 } from '../../util';
 import { captureTurnCheckpoint } from '../checkpoints';
 import { repairChatHistory, safeToolArguments, type LlmMessage } from '../providers';
 import type { ApprovalCoordinator } from './approvals';
-import { buildSystemPrompt, compactLlmMessages, pruneMessages, shouldCompact } from './context';
+import { buildSystemPrompt, compactLlmMessages, computeContextBudget, fitOutputTokens, pruneMessages, shouldCompact } from './context';
 import { RunInterrupted, type ActiveRun, type AgentDeps, type ToolContext } from './types';
 import type { ToolExecutor } from './tools';
 
@@ -122,20 +122,24 @@ export async function runAgentLoop(
           emitDetail();
         }
       }
-      // Budget the prompt against the measured context window: tool schemas and the output reserve count too.
+      // Budget the prompt against the measured context window: tool schemas, the output reserve
+      // and a safety margin for approximate token counts all count too. Fail clearly when the window is too small.
       const toolTokens = estimateToolTokens(iterationDefs);
-      const outputTarget = Math.min(settings.agent.maxOutputTokens, Math.max(256, Math.floor(contextWindow * 0.3)));
-      const promptBudget = Math.max(512, contextWindow - outputTarget - toolTokens - 256);
-      const pruned = pruneMessages(messages, promptBudget);
+      const budget = computeContextBudget({ contextWindow, toolTokens, maxOutputTokens: settings.agent.maxOutputTokens });
+      if (!budget.ok) throw new Error(budget.error);
+      const pruned = pruneMessages(messages, budget.promptBudget);
       // The system message is never dropped; if it alone is too large, trim it to fit the measured window.
-      if (pruned[0]?.role === 'system' && typeof pruned[0].content === 'string' && estimateMessageTokens(pruned as unknown as { content?: unknown; tool_calls?: unknown }[]) + toolTokens + 256 > contextWindow) {
-        const maxSystemChars = Math.max(1200, (contextWindow - toolTokens - 640) * 4);
+      const systemBudgetTokens = Math.max(128, contextWindow - toolTokens - budget.safetyTokens - 256);
+      if (pruned[0]?.role === 'system' && typeof pruned[0].content === 'string' && estimateMessageTokens(pruned as unknown as { content?: unknown; tool_calls?: unknown }[]) + toolTokens + budget.safetyTokens > contextWindow) {
+        const maxSystemChars = Math.max(400, systemBudgetTokens * 4);
         if (pruned[0].content.length > maxSystemChars) {
           pruned[0] = { ...pruned[0], content: `${pruned[0].content.slice(0, maxSystemChars)}\n[System prompt truncated to fit the model context window.]` };
         }
       }
       const promptTokens = estimateMessageTokens(pruned as unknown as { content?: unknown; tool_calls?: unknown }[]) + toolTokens;
-      const maxTokens = Math.max(256, Math.min(settings.agent.maxOutputTokens, contextWindow - promptTokens - 128));
+      const fit = fitOutputTokens({ contextWindow, promptTokens, safetyTokens: budget.safetyTokens, maxOutputTokens: settings.agent.maxOutputTokens });
+      if (!fit.ok) throw new Error(fit.error);
+      const maxTokens = fit.maxTokens;
       const uiMessageId = newId('msg');
       let uiMessageCreated = false;
       let content = '';

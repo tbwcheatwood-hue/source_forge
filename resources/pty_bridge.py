@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 POSIX_AVAILABLE = True
 try:
@@ -120,11 +121,9 @@ def _piped_mode(cwd: str, shell: str) -> int:
         except OSError:
             pass
         finally:
-            try:
-                if proc.stdin:
-                    proc.stdin.close()
-            except OSError:
-                pass
+            # Parent stdin closed (app exit/crash): terminate the whole shell tree, do not linger.
+            _kill_tree(proc.pid, signal.SIGTERM)
+            threading.Timer(0.5, lambda: _kill_tree(proc.pid, signal.SIGKILL)).start()
 
     def pump_out() -> None:
         try:
@@ -191,7 +190,8 @@ def main() -> int:
     child_status: int | None = None
 
     def on_term(_signum, _frame):
-        _kill_tree(pid, signal.SIGTERM)
+        _kill_tree(pid, signal.SIGKILL)
+        raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGHUP, on_term)
@@ -235,11 +235,10 @@ def main() -> int:
                 except OSError:
                     data = b""
                 if data == b"":
+                    # stdin EOF means the Electron parent closed the channel (close/quit/crash).
+                    # Treat it as shutdown, not as an interactive Ctrl-D.
                     stdin_open = False
-                    try:
-                        os.write(master, b"\x04")
-                    except OSError:
-                        pass
+                    break
                 elif data:
                     try:
                         os.write(master, data)
@@ -272,10 +271,26 @@ def main() -> int:
     finally:
         if child_status is None:
             _kill_tree(pid, signal.SIGHUP)
-            try:
-                _, child_status = os.waitpid(pid, 0)
-            except (ChildProcessError, OSError):
-                child_status = 0
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                try:
+                    done, status = os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    child_status = 0
+                    break
+                except OSError:
+                    child_status = 0
+                    break
+                if done == pid:
+                    child_status = status
+                    break
+                time.sleep(0.02)
+            if child_status is None:
+                _kill_tree(pid, signal.SIGKILL)
+                try:
+                    _, child_status = os.waitpid(pid, 0)
+                except (ChildProcessError, OSError):
+                    child_status = 0
         # Reap any background children left in the shell session.
         _kill_tree(pid, signal.SIGKILL)
         try:

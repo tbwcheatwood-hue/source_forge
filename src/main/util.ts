@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export function nowIso(): string {
   return new Date().toISOString();
@@ -182,6 +182,23 @@ export function readTextIfExists(path: string, maxBytes = 64_000): string | null
 export function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return min;
   return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+/** Build a PATH that works on Windows and POSIX; Windows keeps the inherited PATH verbatim. */
+export function safePathEnv(platform: NodeJS.Platform, inheritedPath: string | undefined, home: string): string {
+  const inherited = inheritedPath ?? '';
+  if (platform === 'win32') return inherited;
+  return [join(home, '.local', 'bin'), join(home, '.cargo', 'bin'), '/usr/local/bin', '/usr/local/sbin', '/usr/sbin', '/usr/bin', '/sbin', '/bin', inherited].filter(Boolean).join(delimiter);
+}
+
+/** Serialize async operations so only one runs at a time, in call order. */
+export function createSerialQueue(): <T>(fn: () => Promise<T>) => Promise<T> {
+  let tail: Promise<void> = Promise.resolve();
+  return <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = tail.then(fn, fn);
+    tail = run.then(() => undefined, () => undefined);
+    return run;
+  };
 }
 
 export function killGroup(pid: number | undefined | null, signal: NodeJS.Signals = 'SIGTERM'): void {

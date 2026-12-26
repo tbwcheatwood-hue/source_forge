@@ -148,10 +148,18 @@ export function safeToolArguments(raw: unknown): string {
 /** Repair legacy stored histories so one malformed model call does not block every later request. */
 export function repairChatHistory(messages: LlmMessage[]): boolean {
   let changed = false;
+  const seenIds = new Set<string>();
   for (const m of messages) {
     if (m.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
     for (const tc of m.tool_calls) {
       if (!tc || !tc.function) continue;
+      if (typeof tc.id !== 'string' || !tc.id || seenIds.has(tc.id)) {
+        let n = 1;
+        while (seenIds.has(`call_repaired_${n}`)) n += 1;
+        tc.id = `call_repaired_${n}`;
+        changed = true;
+      }
+      seenIds.add(tc.id);
       if (!tc.function.name) {
         tc.function.name = 'unknown_tool';
         changed = true;
@@ -163,6 +171,44 @@ export function repairChatHistory(messages: LlmMessage[]): boolean {
       }
     }
   }
+  // Ensure every stored assistant tool call has a matching tool result. A crash between
+  // multiple tool calls can leave later call ids unanswered and permanently block resume.
+  const repaired: LlmMessage[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === 'tool') {
+      // Orphan tool result with no assistant call before it.
+      changed = true;
+      continue;
+    }
+    repaired.push(m);
+    if (m.role !== 'assistant' || !Array.isArray(m.tool_calls) || !m.tool_calls.length) continue;
+    const callIds = new Set(m.tool_calls.map((tc) => tc?.id).filter(Boolean));
+    let j = i + 1;
+    const answered = new Set<string>();
+    while (j < messages.length && messages[j].role === 'tool') {
+      const result = messages[j];
+      const id = result.tool_call_id;
+      if (id && callIds.has(id) && !answered.has(id)) {
+        answered.add(id);
+        repaired.push(result);
+      } else {
+        // Tool result for an unknown or duplicate call id.
+        changed = true;
+      }
+      j += 1;
+    }
+    for (const tc of m.tool_calls) {
+      if (!tc?.id || answered.has(tc.id)) continue;
+      repaired.push({
+        role: 'tool', tool_call_id: tc.id,
+        content: JSON.stringify({ ok: false, error: { code: 'OUTCOME_UNKNOWN', message: 'The app was interrupted before this tool call returned a result. Its outcome is unknown. Inspect the workspace before retrying. Do not assume it succeeded or failed.' } }),
+      });
+      changed = true;
+    }
+    i = j - 1;
+  }
+  if (changed) messages.splice(0, messages.length, ...repaired);
   return changed;
 }
 
@@ -176,6 +222,184 @@ export interface StreamResult {
 interface ParsedTextToolCalls {
   content: string;
   toolCalls: LlmToolCall[];
+}
+
+type TextToolCall = { name: string; args: unknown };
+interface ToolCallSpan {
+  start: number;
+  end: number;
+  calls: TextToolCall[];
+}
+
+/** Convert tool arguments to a JSON-object string for assistant history. */
+function argsToString(args: unknown): string {
+  if (typeof args === 'string') {
+    const trimmed = args.trim();
+    if (!trimmed) return '{}';
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return trimmed;
+    } catch {
+      return '{}';
+    }
+    return '{}';
+  }
+  if (args && typeof args === 'object' && !Array.isArray(args)) {
+    try {
+      return JSON.stringify(args);
+    } catch {
+      return '{}';
+    }
+  }
+  return '{}';
+}
+
+function jsonToolCall(value: unknown): TextToolCall | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const obj = value as Record<string, unknown>;
+  const fn = obj.function && typeof obj.function === 'object' && !Array.isArray(obj.function)
+    ? (obj.function as Record<string, unknown>)
+    : obj;
+  const name = typeof fn.name === 'string' ? fn.name.trim() : '';
+  if (!name) return null;
+  const args = fn.arguments ?? fn.parameters ?? fn.input ?? {};
+  return { name, args };
+}
+
+function jsonToolCalls(value: unknown): TextToolCall[] {
+  if (Array.isArray(value)) return value.map(jsonToolCall).filter((c): c is TextToolCall => c !== null);
+  const one = jsonToolCall(value);
+  return one ? [one] : [];
+}
+
+/** Extract one JSON object or array that starts at (or after whitespace from) an index. */
+function extractJsonValueAt(text: string, index: number): { value: unknown; start: number; end: number } | null {
+  let i = index;
+  while (i < text.length && /\s/.test(text[i])) i++;
+  if (text[i] !== '{' && text[i] !== '[') return null;
+  const start = i;
+  const open = text[i];
+  const close = open === '{' ? '}' : ']';
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{' || ch === '[') depth += 1;
+    else if (ch === '}' || ch === ']') {
+      depth -= 1;
+      if (depth === 0) {
+        if (ch !== close) return null;
+        try {
+          return { value: JSON.parse(text.slice(start, i + 1)), start, end: i + 1 };
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const SPECIAL_TOKEN_RE = /<(?:｜|\|)[^>]*>/g;
+
+/** Parse one <tool_call> block: Qwen XML, GLM arg_key/arg_value or JSON. */
+function parseToolCallBlock(body: string, tools: LlmTool[]): TextToolCall[] {
+  const xml = /<function=\s*"?([^"\s>]+)"?\s*>([\s\S]*?)<\/function>/.exec(body);
+  if (xml) {
+    const name = xml[1].trim();
+    const args: Record<string, unknown> = {};
+    const paramRe = /<parameter=\s*"?([^"\s>]+)"?\s*>([\s\S]*?)<\/parameter>/g;
+    let param: RegExpExecArray | null;
+    while ((param = paramRe.exec(xml[2]))) {
+      const key = param[1].trim();
+      const value = param[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+      args[key] = decodeXmlParamValue(value, xmlParamSchema(tools, name, key));
+    }
+    return [{ name, args }];
+  }
+  const glm = /^\s*([A-Za-z0-9_.-]+)\s*<arg_key>/.exec(body);
+  if (glm) {
+    const name = glm[1].trim();
+    const args: Record<string, unknown> = {};
+    const pairRe = /<arg_key>\s*([\s\S]*?)\s*<\/arg_key>\s*<arg_value>\s*([\s\S]*?)\s*<\/arg_value>/g;
+    let pair: RegExpExecArray | null;
+    while ((pair = pairRe.exec(body))) {
+      const key = pair[1].trim();
+      args[key] = decodeXmlParamValue(pair[2], xmlParamSchema(tools, name, key));
+    }
+    return [{ name, args }];
+  }
+  try {
+    const parsed = JSON.parse(body.trim()) as unknown;
+    const calls = jsonToolCalls(parsed);
+    if (calls.length) return calls;
+  } catch {
+    /* not a JSON tool call */
+  }
+  return [];
+}
+
+/** Parse marker followed by one or more JSON tool-call objects (Mistral, Llama). */
+function parseMarkerJson(text: string, spans: ToolCallSpan[], marker: string): void {
+  let idx = text.indexOf(marker);
+  while (idx >= 0) {
+    const extracted = extractJsonValueAt(text, idx + marker.length);
+    if (extracted) {
+      const calls = jsonToolCalls(extracted.value);
+      if (calls.length) {
+        let end = extracted.end;
+        for (;;) {
+          const next = extractJsonValueAt(text, end);
+          if (!next) break;
+          const more = jsonToolCalls(next.value);
+          if (!more.length) break;
+          calls.push(...more);
+          end = next.end;
+        }
+        spans.push({ start: idx, end, calls });
+        idx = text.indexOf(marker, end);
+        continue;
+      }
+    }
+    idx = text.indexOf(marker, idx + marker.length);
+  }
+}
+
+/** Parse DeepSeek-style blocks: <｜tool▁calls▁begin｜>function<sep>name ... <｜tool▁calls▁end｜>. */
+function parseDeepSeekInner(inner: string, tools: LlmTool[]): TextToolCall[] {
+  const calls: TextToolCall[] = [];
+  const callRe = /function\s*(?:<(?:｜|\|)[^>]*>\s*)*([A-Za-z0-9_.-]+)([\s\S]*?)(?=function\s*(?:<(?:｜|\|)[^>]*>\s*)*[A-Za-z0-9_.-]+|$)/g;
+  let match: RegExpExecArray | null;
+  while ((match = callRe.exec(inner))) {
+    const name = match[1].trim();
+    const rest = match[2].replace(SPECIAL_TOKEN_RE, ' ').trim();
+    let args: unknown = {};
+    const fence = /```(?:json)?\s*\n([\s\S]*?)```/.exec(rest);
+    if (fence) {
+      try {
+        args = JSON.parse(fence[1].trim());
+      } catch {
+        args = {};
+      }
+    } else {
+      const extracted = extractJsonValueAt(rest, 0);
+      if (extracted) args = extracted.value;
+    }
+    if (args && typeof args === 'object' && !Array.isArray(args)) calls.push({ name, args });
+  }
+  void tools;
+  return calls;
 }
 
 function xmlParamSchema(tools: LlmTool[], toolName: string, paramName: string): string | null {
@@ -211,63 +435,70 @@ function decodeXmlParamValue(raw: string, type: string | null): unknown {
   return type === 'string' ? raw : trimmed;
 }
 
+const TOOL_CALL_MARKERS = ['<tool_call>', '[TOOL_CALLS]', '<|python_tag|>']; 
+const DEEPSEEK_BEGIN_RE = /<(?:｜|\|)tool[^>]*begin[^>]*(?:｜|\|)>/;
+
 /**
- * Parse Qwen4 XML tool calls that some OpenAI-compatible servers return in message.content:
- * <tool_call><function=NAME><parameter=KEY>value</parameter></function></tool_call>
+ * Parse text tool calls from local model formats: Qwen XML (<tool_call>), GLM arg_key/arg_value,
+ * Hermes JSON (<tool_call>{...}</tool_call>), Mistral [TOOL_CALLS], Llama <|python_tag|>
+ * and DeepSeek tool call blocks.
  */
 export function parseTextToolCalls(raw: string, tools: LlmTool[] = []): ParsedTextToolCalls {
   const text = raw ?? '';
-  if (!text.includes('<tool_call>')) return { content: text, toolCalls: [] };
-  const toolCalls: LlmToolCall[] = [];
-  let remaining = '';
-  let lastIndex = 0;
+  const spans: ToolCallSpan[] = [];
   const blockRe = /<tool_call>([\s\S]*?)<\/tool_call>/g;
   let block: RegExpExecArray | null;
   while ((block = blockRe.exec(text))) {
-    remaining += text.slice(lastIndex, block.index);
-    lastIndex = block.index + block[0].length;
-    const body = block[1];
-    const xml = /<function=\s*"?([^"\s>]+)"?\s*>([\s\S]*?)<\/function>/.exec(body);
-    if (xml) {
-      const name = xml[1].trim();
-      const args: Record<string, unknown> = {};
-      const paramRe = /<parameter=\s*"?([^"\s>]+)"?\s*>([\s\S]*?)<\/parameter>/g;
-      let param: RegExpExecArray | null;
-      while ((param = paramRe.exec(xml[2]))) {
-        const key = param[1].trim();
-        const value = param[2].replace(/^\r?\n/, '').replace(/\r?\n$/, '');
-        args[key] = decodeXmlParamValue(value, xmlParamSchema(tools, name, key));
-      }
-      toolCalls.push({ id: `call_xml_${toolCalls.length}`, name, arguments: JSON.stringify(args) });
-      continue;
-    }
-    try {
-      const parsed = JSON.parse(body.trim()) as { name?: unknown; arguments?: unknown; function?: { name?: unknown; arguments?: unknown } };
-      const fn = parsed.function ?? parsed;
-      const name = typeof fn.name === 'string' ? fn.name : '';
-      if (name) {
-        let args: unknown = fn.arguments;
-        if (typeof args === 'string') args = args.trim() ? JSON.parse(args) : {};
-        toolCalls.push({ id: `call_xml_${toolCalls.length}`, name, arguments: JSON.stringify(args ?? {}) });
-        continue;
-      }
-    } catch {
-      /* not a JSON tool call; keep the text */
-    }
-    remaining += block[0];
+    const calls = parseToolCallBlock(block[1], tools);
+    if (calls.length) spans.push({ start: block.index, end: block.index + block[0].length, calls });
   }
-  remaining += text.slice(lastIndex);
-  if (!toolCalls.length) return { content: text, toolCalls: [] };
+  parseMarkerJson(text, spans, '[TOOL_CALLS]');
+  parseMarkerJson(text, spans, '<|python_tag|>');
+  const deepRe = /<(?:｜|\|)tool[^>]*begin[^>]*(?:｜|\|)>([\s\S]*?)<(?:｜|\|)tool[^>]*end[^>]*(?:｜|\|)>/g;
+  let deep: RegExpExecArray | null;
+  while ((deep = deepRe.exec(text))) {
+    const calls = parseDeepSeekInner(deep[1], tools);
+    if (calls.length) spans.push({ start: deep.index, end: deep.index + deep[0].length, calls });
+  }
+  if (!spans.length) return { content: text, toolCalls: [] };
+  spans.sort((a, b) => a.start - b.start);
+  const toolCalls: LlmToolCall[] = [];
+  let remaining = '';
+  let last = 0;
+  for (const span of spans) {
+    if (span.start < last) continue;
+    remaining += text.slice(last, span.start);
+    last = span.end;
+    for (const call of span.calls) {
+      toolCalls.push({ id: `call_text_${toolCalls.length}`, name: call.name, arguments: argsToString(call.args) });
+    }
+  }
+  remaining += text.slice(last);
   return { content: remaining.trim(), toolCalls };
 }
 
 /** Length of streamed text that is safe to show before a tool-call block starts. */
 function safeStreamContentLength(text: string): number {
-  const idx = text.indexOf('<tool_call>');
-  if (idx >= 0) return idx;
-  const lastLt = text.lastIndexOf('<');
-  if (lastLt >= 0 && '<tool_call>'.startsWith(text.slice(lastLt))) return lastLt;
-  return text.length;
+  let cut = text.length;
+  const markers: { raw: string; index: number }[] = [];
+  for (const marker of TOOL_CALL_MARKERS) {
+    const idx = text.indexOf(marker);
+    if (idx >= 0) markers.push({ raw: marker, index: idx });
+  }
+  const deep = DEEPSEEK_BEGIN_RE.exec(text);
+  if (deep) markers.push({ raw: deep[0], index: deep.index });
+  for (const found of markers) cut = Math.min(cut, found.index);
+  if (markers.length) return cut;
+  // Hide a trailing partial marker so markup never flashes in the UI.
+  for (const marker of [...TOOL_CALL_MARKERS, '<｜tool▁calls▁begin｜>', '<|tool▁calls▁begin|>']) {
+    for (let len = Math.min(marker.length - 1, text.length); len >= 1; len--) {
+      if (marker.startsWith(text.slice(text.length - len))) {
+        cut = Math.min(cut, text.length - len);
+        break;
+      }
+    }
+  }
+  return cut;
 }
 
 export class ProviderError extends Error {
@@ -367,6 +598,44 @@ function explainHttpError(kind: ProviderKind, status: number, body: string, base
     return new ProviderError(`${label} cannot serve the model right now (HTTP ${status}). It may still be loading. ${detail}`, 'UNAVAILABLE');
   }
   return new ProviderError(`${label} returned HTTP ${status}: ${detail || 'no error detail'}`, 'HTTP_ERROR');
+}
+
+/** Check that a tool call names a provided Build tool and carries arguments that match its schema. */
+export function validateCatalogToolCall(call: LlmToolCall, catalog: LlmTool[]): { ok: true } | { ok: false; detail: string } {
+  const def = catalog.find((t) => t.function?.name === call.name);
+  if (!def) {
+    return { ok: false, detail: `Emitted tool call "${call.name || '(empty)'}" which is not in the Build catalog.` };
+  }
+  let parsed: unknown;
+  try {
+    parsed = call.arguments.trim() === '' ? {} : JSON.parse(call.arguments);
+  } catch {
+    return { ok: false, detail: `Tool call ${call.name} arguments were not valid JSON.` };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, detail: `Tool call ${call.name} arguments were not a JSON object.` };
+  }
+  const args = parsed as Record<string, unknown>;
+  const params = def.function.parameters as { properties?: Record<string, { type?: unknown; enum?: unknown[] }>; required?: unknown };
+  const required = Array.isArray(params.required) ? params.required.filter((r): r is string => typeof r === 'string') : [];
+  for (const key of required) {
+    if (!(key in args)) return { ok: false, detail: `Tool call ${call.name} is missing required argument "${key}".` };
+  }
+  for (const [key, value] of Object.entries(args)) {
+    const prop = params.properties?.[key];
+    if (!prop) continue;
+    if (Array.isArray(prop.enum) && !prop.enum.includes(value)) {
+      return { ok: false, detail: `Tool call ${call.name} argument "${key}" is not an allowed value.` };
+    }
+    const type = typeof prop.type === 'string' ? prop.type : Array.isArray(prop.type) ? prop.type.find((t): t is string => typeof t === 'string' && t !== 'null') : undefined;
+    if (type === 'string' && typeof value !== 'string') return { ok: false, detail: `Tool call ${call.name} argument "${key}" must be a string.` };
+    if (type === 'integer' && !(typeof value === 'number' && Number.isInteger(value))) return { ok: false, detail: `Tool call ${call.name} argument "${key}" must be an integer.` };
+    if (type === 'number' && typeof value !== 'number') return { ok: false, detail: `Tool call ${call.name} argument "${key}" must be a number.` };
+    if (type === 'boolean' && typeof value !== 'boolean') return { ok: false, detail: `Tool call ${call.name} argument "${key}" must be a boolean.` };
+    if (type === 'array' && !Array.isArray(value)) return { ok: false, detail: `Tool call ${call.name} argument "${key}" must be an array.` };
+    if (type === 'object' && (!value || typeof value !== 'object' || Array.isArray(value))) return { ok: false, detail: `Tool call ${call.name} argument "${key}" must be an object.` };
+  }
+  return { ok: true };
 }
 
 export class ProviderService {
@@ -640,7 +909,7 @@ export class ProviderService {
     try {
       result = await runStream(baseMax);
     } catch (err) {
-      if (signal.aborted || emitted) throw err;
+      if (signal.aborted || emitted || (err instanceof ProviderError && err.code === 'STREAM_INCOMPLETE')) throw err;
       // Some servers reject streamed tool requests. Fall back once to a complete non-streaming request.
       try {
         const fallback = await this.completeOnce(kind, cfg, messages, tools, { maxTokens: Math.max(baseMax, 1024), toolChoice: 'auto', signal });
@@ -698,6 +967,7 @@ export class ProviderService {
     let content = '';
     let emittedLength = 0;
     let finishReason: string | null = null;
+    let sawDone = false;
     let usage: Record<string, unknown> | undefined;
     const partials = new Map<number, { id: string; name: string; arguments: string }>();
     const consumeLine = (line: string): boolean => {
@@ -705,7 +975,10 @@ export class ProviderService {
       if (!trimmed.startsWith('data:')) return false;
       const data = trimmed.slice(5).trim();
       if (!data) return false;
-      if (data === '[DONE]') return true;
+      if (data === '[DONE]') {
+        sawDone = true;
+        return true;
+      }
       let evt: {
         choices?: { delta?: { content?: string | null; tool_calls?: { index?: number; id?: string; function?: { name?: string; arguments?: string } }[] }; finish_reason?: string | null }[];
         usage?: Record<string, unknown>;
@@ -744,7 +1017,8 @@ export class ProviderService {
       return false;
     };
     try {
-      while (true) {
+      let streamDone = false;
+      while (!streamDone) {
         const { value, done } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
@@ -753,12 +1027,13 @@ export class ProviderService {
           const line = buffer.slice(0, idx);
           buffer = buffer.slice(idx + 1);
           if (consumeLine(line)) {
+            streamDone = true;
             await reader.cancel().catch(() => undefined);
             break;
           }
         }
       }
-      if (buffer.trim()) consumeLine(buffer);
+      if (!streamDone && buffer.trim()) consumeLine(buffer);
     } catch (err) {
       if (signal.aborted) throw err;
       throw explainFetchError(err, kind, normalizeBase(cfg.baseUrl));
@@ -768,6 +1043,9 @@ export class ProviderService {
       } catch {
         /* reader may already be closed */
       }
+    }
+    if (!sawDone && !finishReason) {
+      throw new ProviderError(`${providerLabel(kind)} stream ended before completion. The answer may be incomplete.`, 'STREAM_INCOMPLETE');
     }
     const nativeCalls = Array.from(partials.entries())
       .sort(([a], [b]) => a - b)
@@ -969,21 +1247,17 @@ export class ProviderService {
               catalog, { maxTokens: 512, timeoutMs: 120000 },
               (res) => res.toolCalls.length > 0,
             );
-            for (const call of r.toolCalls) {
-              try {
-                const parsed = JSON.parse(call.arguments || '{}');
-                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                  return { ok: false, detail: `Tool call ${call.name} arguments were not a JSON object.` };
-                }
-              } catch {
-                return { ok: false, detail: `Tool call ${call.name} arguments were not valid JSON.` };
+            if (!r.toolCalls.length) {
+              if (r.finishReason === 'length') {
+                return { ok: false, detail: 'The model ran out of output tokens before it answered the full Build tool set.' };
               }
+              return { ok: false, detail: `The full Build tool set was accepted but the model did not emit a tool call (finish_reason=${r.finishReason ?? 'unknown'}). Text: “${r.content.slice(0, 80)}”` };
             }
-            if (r.toolCalls.length) return { ok: true, detail: `Full Build tool set accepted; emitted ${r.toolCalls.map((c) => c.name).join(', ')}.` };
-            if (r.finishReason === 'length') {
-              return { ok: false, detail: 'The model ran out of output tokens before it answered the full Build tool set.' };
+            for (const call of r.toolCalls) {
+              const valid = validateCatalogToolCall(call, catalog);
+              if (!valid.ok) return { ok: false, detail: `Full Build tool set: ${valid.detail}` };
             }
-            return { ok: true, detail: `Full Build tool set accepted (no tool call emitted; finish_reason=${r.finishReason ?? 'unknown'}).` };
+            return { ok: true, detail: `Full Build tool set accepted; emitted valid ${r.toolCalls.map((c) => c.name).join(', ')} call(s).` };
           } catch (err) {
             // The full set failed. Probe each tool individually so one bad schema is named without hiding the others.
             const failing: string[] = [];
@@ -1013,22 +1287,15 @@ export class ProviderService {
           try {
             const r = await this.chatStream(
               kind, cfg,
-              [{ role: 'user', content: 'What is the weather in Paris? Call the get_weather tool now. Do not answer in prose.' }],
-              [weatherTool, lookupTool], controller.signal, () => undefined, { maxTokens: 512 },
+              [{ role: 'user', content: 'List the project files in the current folder. Call one provided tool with valid JSON arguments. Do not answer in prose.' }],
+              catalog, controller.signal, () => undefined, { maxTokens: 512 },
             );
             if (!r.toolCalls.length) {
-              return { ok: false, detail: `Streamed reply had no tool call (finish_reason=${r.finishReason ?? 'unknown'}).` };
+              return { ok: false, detail: `Streamed reply had no tool call from the Build catalog (finish_reason=${r.finishReason ?? 'unknown'}).` };
             }
-            const call = r.toolCalls[0];
-            if (call.name !== 'get_weather' && call.name !== 'lookup_score') return { ok: false, detail: `Streamed an unknown tool ${call.name || '(empty)'}.` };
-            let parsed: unknown;
-            try {
-              parsed = JSON.parse(call.arguments || '{}');
-            } catch {
-              return { ok: false, detail: 'Streamed tool arguments were not valid JSON.' };
-            }
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false, detail: 'Streamed tool arguments were not a JSON object.' };
-            return { ok: true, detail: `Streamed ${call.name}(${JSON.stringify(parsed).slice(0, 80)}).` };
+            const valid = validateCatalogToolCall(r.toolCalls[0], catalog);
+            if (!valid.ok) return { ok: false, detail: `Streamed reply: ${valid.detail}` };
+            return { ok: true, detail: `Streamed a valid ${r.toolCalls[0].name} call (${r.toolCalls[0].arguments.slice(0, 80)}).` };
           } catch (err) {
             return { ok: false, detail: err instanceof Error ? err.message.slice(0, 180) : String(err) };
           } finally {

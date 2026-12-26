@@ -13,6 +13,7 @@ const api: SourceForgeApi = {
     createProject: (input) => invoke('app:createProject', input),
     openWorkspace: (path) => invoke('app:openWorkspace', path),
     closeWorkspace: () => invoke('app:closeWorkspace'),
+    openPreviewWindow: (url) => invoke('app:openPreviewWindow', url),
     windowControl: (action) => ipcRenderer.send('app:windowControl', action),
   },
   settings: {

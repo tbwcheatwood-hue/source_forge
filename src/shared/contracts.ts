@@ -476,7 +476,6 @@ export interface AppEvent {
     | 'file:changed'
     | 'changes:update'
     | 'toast'
-    | 'terminal:exit'
     | 'health:update'
     | 'subagent:start'
     | 'subagent:step'
@@ -615,6 +614,7 @@ export interface SourceForgeApi {
     createProject(input: { name: string; parentDir: string; template: ProjectTemplate }): Promise<Workspace>;
     openWorkspace(path: string): Promise<Workspace>;
     closeWorkspace(): Promise<void>;
+    openPreviewWindow(url: string): Promise<boolean>;
     windowControl(action: 'minimize' | 'maximize' | 'close'): void;
   };
   settings: {

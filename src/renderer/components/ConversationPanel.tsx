@@ -622,7 +622,7 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
               <div className="banner amber"><AlertTriangle size={16} /><div><strong>Completed without a passing verification</strong><span>The agent stopped while a check was failing or unverified. Read the real check output before trusting the change.</span></div></div>
             )}
             {runningTask && !pendingApproval && (
-              <div className="agent-working"><LoaderCircle size={14} className="spin" /><span>{[state === 'inspecting' ? 'Inspecting project' : state === 'planning' ? 'Planning' : state === 'executing' ? 'Executing' : state === 'waiting_for_approval' ? 'Waiting for approval' : state === 'running_checks' ? 'Running checks' : state === 'reconnecting' ? 'Reconnecting' : state === 'paused' ? 'Paused' : 'Executing']}...</span><span className="muted">Use Pause or Stop below. No hidden reasoning is shown.</span></div>
+              <div className="agent-working"><LoaderCircle size={14} className="spin" /><span>{[state === 'inspecting' ? 'Inspecting project' : state === 'planning' ? 'Planning' : state === 'executing' ? 'Executing' : state === 'waiting_for_approval' ? 'Waiting for approval' : state === 'running_checks' ? 'Running checks' : state === 'reconnecting' ? 'Reconnecting' : state === 'paused' ? 'Paused' : 'Executing']}...</span><span className="muted">Use Pause or Hard stop below. No hidden reasoning is shown.</span></div>
             )}
           </div>
         )}
@@ -693,8 +693,8 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
             <div className="composer-right">
               {runningTask ? (
                 <>
-                  <button type="button" className="btn btn-small btn-secondary" onClick={() => void pauseTask()} title="Pause at a safe boundary"><Pause size={13} /> Pause</button>
-                  <button type="button" className="btn btn-small btn-danger" onClick={() => void stopTask()} title="Stop the agent now"><CircleStop size={13} /> Stop</button>
+                  <button type="button" className="btn btn-small btn-secondary" onClick={() => void pauseTask()} title="Pause at a safe boundary. A running Bridge check keeps running until Hard stop."><Pause size={13} /> Pause</button>
+                  <button type="button" className="btn btn-small btn-danger" onClick={() => void stopTask()} title="Hard stop: stop the agent now and cancel any active Bridge check with build_cancel"><CircleStop size={13} /> Hard stop</button>
                 </>
               ) : (
                 <button type="button" className="send-btn" onClick={() => void handleSend()} disabled={sendDisabled} title={buildBlocked ? buildBlocked : hasPendingApproval ? 'Resolve the approval request first' : 'Send task (Enter)'}>

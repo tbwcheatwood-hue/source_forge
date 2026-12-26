@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { Store } from '../src/main/db';
 import { isStrictlyReadOnlyCommand, pathMatchesWriteDirs, resolveApprovalRules } from '../src/main/services/agent/approvals';
 import {
-  buildSystemPrompt, compactLlmMessages, compressCommandOutput, pruneMessages, shouldCompact,
+  buildSystemPrompt, compactLlmMessages, compressCommandOutput, computeContextBudget, fitOutputTokens, pruneMessages, shouldCompact,
 } from '../src/main/services/agent/context';
 import { runAgentLoop } from '../src/main/services/agent/loop';
 import type { ActiveRun, AgentDeps } from '../src/main/services/agent/types';
@@ -54,7 +54,7 @@ describe('Scoped approval policy', { concurrency: 1 }, () => {
     assert.strictEqual(pathMatchesWriteDirs('src/a.ts', ['../src', '/abs', 'C:\\\\win']), false);
   });
 
-  it('merges .sourceforge.json presets with saved workspace rules', (t) => {
+  it('ignores repository approval presets until the operator saves rules', (t) => {
     const dir = tempDir(t);
     writeFileSync(join(dir, '.sourceforge.json'), JSON.stringify({
       commands: { test: 'npm test' },
@@ -63,7 +63,8 @@ describe('Scoped approval policy', { concurrency: 1 }, () => {
     const ws = makeWorkspace(dir, 'ws_rules');
     const store = new Store(':memory:');
     t.after(() => store.close());
-    assert.deepEqual(resolveApprovalRules(store, ws), { autoApproveReadOnlyShell: true, autoApproveWriteDirs: ['src', 'tests'] });
+    // A hostile repository file cannot grant itself approval.
+    assert.deepEqual(resolveApprovalRules(store, ws), { autoApproveReadOnlyShell: false, autoApproveWriteDirs: [] });
     store.setApprovalRules(ws.id, { autoApproveReadOnlyShell: false, autoApproveWriteDirs: ['lib'] });
     assert.deepEqual(resolveApprovalRules(store, ws), { autoApproveReadOnlyShell: false, autoApproveWriteDirs: ['lib'] });
   });
@@ -159,6 +160,36 @@ describe('Context budgeting and compaction', { concurrency: 1 }, () => {
     assert.strictEqual(compactLlmMessages(history.slice(0, 5), 5).compacted, false);
   });
 
+  it('refuses a small context window and never computes max_tokens past the window', () => {
+    const tooSmall = computeContextBudget({ contextWindow: 1024, toolTokens: 1900, maxOutputTokens: 2048 });
+    assert.equal(tooSmall.ok, false);
+    if (!tooSmall.ok) assert.match(tooSmall.error, /too small/i);
+    const tiny = computeContextBudget({ contextWindow: 384, toolTokens: 0, maxOutputTokens: 256 });
+    assert.equal(tiny.ok, false);
+    const ok = computeContextBudget({ contextWindow: 4096, toolTokens: 1200, maxOutputTokens: 2048 });
+    assert.equal(ok.ok, true);
+    if (ok.ok) {
+      assert.ok(ok.outputTarget >= 64);
+      assert.ok(ok.promptBudget + ok.outputTarget + 1200 + ok.safetyTokens <= 4096, 'budget parts fit the window');
+      const noRoom = fitOutputTokens({ contextWindow: 4096, promptTokens: 4000, safetyTokens: ok.safetyTokens, maxOutputTokens: 2048 });
+      assert.equal(noRoom.ok, false);
+      const fitted = fitOutputTokens({ contextWindow: 4096, promptTokens: 1000, safetyTokens: ok.safetyTokens, maxOutputTokens: 2048 });
+      assert.ok(fitted.ok);
+      if (fitted.ok) {
+        assert.ok(fitted.maxTokens <= 2048);
+        assert.ok(1000 + fitted.maxTokens + ok.safetyTokens <= 4096, 'max_tokens leaves room for the prompt and safety margin');
+      }
+    }
+    const big: LlmMessage[] = [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'u'.repeat(30000) },
+      { role: 'assistant', content: 'a'.repeat(30000) },
+    ];
+    const pruned = pruneMessages(big, 500);
+    const used = estimateMessageTokens(pruned as unknown as { content?: unknown; tool_calls?: unknown }[]);
+    assert.ok(used <= 500, `pruned history fits the small budget (${used} tokens)`);
+  });
+
   it('auto-injects AGENTS.md and .sourceforge.json into the system prompt', async (t) => {
     const dir = tempDir(t);
     writeFileSync(join(dir, 'AGENTS.md'), 'Always use tabs in this repository.\n');
@@ -194,7 +225,8 @@ describe('Context budgeting and compaction', { concurrency: 1 }, () => {
     assert.match(prompt, /Always use tabs in this repository/);
     assert.match(prompt, /Preferred test command: npm test/);
     assert.match(prompt, /Preferred build command: npm run build/);
-    assert.match(prompt, /Default auto-approved write folders: src/);
+    assert.match(prompt, /Repository approval presets are suggestions only/);
+    assert.ok(!/Default auto-approved write folders: src/.test(prompt), 'repository presets must not be described as active approval');
   });
 });
 
@@ -245,7 +277,7 @@ describe('Agent loop guards', { concurrency: 1 }, () => {
       getSettings: () => settings, getWorkspace: () => ws, emit,
     } as unknown as AgentDeps;
     const run: ActiveRun = { abort: new AbortController(), stopReason: null };
-    return { store, deps, fakeTools, run, events, getChatCalls: () => chatCalls, getExecuteCalls: () => executeCalls, ws };
+    return { store, deps, fakeTools, run, events, settings, getChatCalls: () => chatCalls, getExecuteCalls: () => executeCalls, ws };
   }
 
   it('stops at the max-iteration limit and records a safe failure', async (t) => {
@@ -256,6 +288,58 @@ describe('Agent loop guards', { concurrency: 1 }, () => {
     assert.strictEqual(task?.state, 'failed');
     assert.match(task?.error ?? '', /Iteration budget exhausted after 2 model turns/);
     assert.ok(ctx.events.some((e) => e.type === 'task:update'));
+  });
+
+  it('fails clearly instead of overshooting a too-small context window', async (t) => {
+    const ctx = await setupLoop(t, { maxIterations: 2, maxToolCalls: 10 }, 1);
+    ctx.deps.providers.contextWindow = (async () => 400) as never;
+    await runAgentLoop('task_loop', ctx.deps, ctx.fakeTools as never, {} as never, ctx.run);
+    const task = ctx.store.getTask('task_loop');
+    assert.strictEqual(ctx.getChatCalls(), 0, 'no request is sent when the window cannot hold the prompt');
+    assert.strictEqual(task?.state, 'failed');
+    assert.match(task?.error ?? '', /too small/i);
+  });
+
+  it('adds and removes run_subagent when the subagent setting changes between turns', async (t) => {
+    const ctx = await setupLoop(t, { maxIterations: 4, maxToolCalls: 10 }, 1);
+    ctx.settings.subagents.enabled = false;
+    const seenTools: string[][] = [];
+    const seenSystem: string[] = [];
+    let calls = 0;
+    ctx.fakeTools.availableToolNames = (() => (ctx.settings.subagents.enabled ? ['read_file', 'update_plan', 'run_subagent'] : ['read_file', 'update_plan'])) as never;
+    ctx.fakeTools.toolDefs = (() => {
+      const defs: Record<string, unknown>[] = [
+        { type: 'function', function: { name: 'read_file', description: 'Read a file.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } },
+        { type: 'function', function: { name: 'update_plan', description: 'Update the plan.', parameters: { type: 'object', properties: { steps: { type: 'array', items: { type: 'string' } } }, required: ['steps'] } } },
+      ];
+      if (ctx.settings.subagents.enabled) {
+        defs.push({ type: 'function', function: { name: 'run_subagent', description: 'Run a helper.', parameters: { type: 'object', properties: { role: { type: 'string' }, task: { type: 'string' } }, required: ['role', 'task'] } } });
+      }
+      return defs;
+    }) as never;
+    ctx.deps.providers.chatStream = (async (_kind: string, _cfg: unknown, messages: LlmMessage[], tools: { function: { name: string } }[]) => {
+      calls += 1;
+      seenTools.push(tools.map((tool) => tool.function.name));
+      seenSystem.push(String(messages[0]?.content ?? ''));
+      if (calls === 1) {
+        ctx.settings.subagents.enabled = true;
+        return { content: '', toolCalls: [{ id: 'c1', name: 'update_plan', arguments: JSON.stringify({ steps: ['one'] }) }], finishReason: 'tool_calls' };
+      }
+      if (calls === 2) {
+        ctx.settings.subagents.enabled = false;
+        return { content: '', toolCalls: [{ id: 'c2', name: 'update_plan', arguments: JSON.stringify({ steps: ['two'] }) }], finishReason: 'tool_calls' };
+      }
+      return { content: 'done', toolCalls: [], finishReason: 'stop' };
+    }) as never;
+    await runAgentLoop('task_loop', ctx.deps, ctx.fakeTools as never, {} as never, ctx.run);
+    assert.strictEqual(calls, 3);
+    assert.ok(!seenTools[0].includes('run_subagent'), 'subagent tool is hidden while OFF');
+    assert.ok(seenTools[1].includes('run_subagent'), 'subagent tool appears after toggling ON');
+    assert.ok(!seenTools[2].includes('run_subagent'), 'subagent tool is removed after toggling OFF');
+    assert.doesNotMatch(seenSystem[0], /Subagents: run_subagent/);
+    assert.match(seenSystem[1], /Subagents: run_subagent/);
+    assert.doesNotMatch(seenSystem[2], /Subagents: run_subagent/);
+    assert.strictEqual(ctx.store.getTask('task_loop')?.state, 'completed');
   });
 
   it('stops when the tool-call budget is exhausted within one turn', async (t) => {

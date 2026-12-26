@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AppSettings, BridgeStatus, BridgeTool, Workspace } from '../../shared/contracts';
-import { dataDir, expandHome, killGroup, nowIso } from '../util';
+import { dataDir, expandHome, killGroup, nowIso, safePathEnv } from '../util';
 
 type JsonRpcId = string | number;
 
@@ -106,7 +106,7 @@ class McpSession {
     mkdirSync(bridgeDataDir, { recursive: true });
     const env: NodeJS.ProcessEnv = {
       ...process.env,
-      PATH: `${join(homedir(), '.local', 'bin')}:${join(homedir(), '.cargo', 'bin')}:/usr/local/bin:/usr/bin:/bin`,
+      PATH: safePathEnv(process.platform, process.env.PATH ?? process.env.Path, homedir()),
       BRIDGE_WORKSPACE: this.workspace.path,
       BRIDGE_READ_ONLY: this.settings.bridge.writeEnabled ? 'false' : 'true',
       // The operator selected this exact project workspace, so its root is the write scope.
@@ -206,13 +206,14 @@ class McpSession {
       const line = this.buffer.slice(0, idx).trim();
       this.buffer = this.buffer.slice(idx + 1);
       if (!line) continue;
-      let msg: Record<string, unknown>;
+      let parsed: unknown;
       try {
-        msg = JSON.parse(line) as Record<string, unknown>;
+        parsed = JSON.parse(line);
       } catch {
-        continue; // stdout logs are not protocol messages
+        parsed = null; // stdout logs are not protocol messages
       }
-      void this.handleMessage(msg);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      void this.handleMessage(parsed as Record<string, unknown>).catch(() => undefined);
     }
   }
 

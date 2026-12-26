@@ -101,7 +101,7 @@ export function CommandPalette({ ctrl, onClose }: { ctrl: Controller; onClose: (
       hint: approvalRules?.autoApproveReadOnlyShell ? 'on' : 'off',
       run: async () => { await updateApprovalRules({ autoApproveReadOnlyShell: !(approvalRules?.autoApproveReadOnlyShell ?? false) }); },
     });
-    const subagentSettings = settings.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000 };
+    const subagentSettings = settings.subagents;
     out.push({
       id: 'subagents:toggle', group: 'Subagents', label: subagentSettings.enabled ? 'Turn subagents off' : 'Turn subagents on',
       hint: subagentSettings.enabled ? 'on' : 'off', keywords: 'scout verifier read-only helper',

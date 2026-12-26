@@ -51,7 +51,7 @@ const VERIFIER_INSTRUCTIONS = [
   'Return one JSON object only, with this shape: {"status":"pass|fail|partial|error","summary":"concise verdict","commands_run":[{"command":"npm test","exit_code":0}],"failures":[{"path":"relative/file","line":12,"error":"trimmed root cause"}],"truncated":false}',
 ].join('\n');
 
-export function roleInstructions(role: SubagentRole): string {
+function roleInstructions(role: SubagentRole): string {
   return role === 'verifier' ? VERIFIER_INSTRUCTIONS : SCOUT_INSTRUCTIONS;
 }
 
@@ -132,17 +132,16 @@ function isVerificationScript(name: string): boolean {
 
 /**
  * Strict allowlist for verifier commands. Rejects shell chaining, piping, subshells
- * and redirection before tokenizing, then permits read-only commands, conventional
- * verification scripts and exact operator-configured project commands.
+ * and redirection before tokenizing, then permits only read-only commands and
+ * conventional verification scripts. Repository config cannot authorize commands.
  */
-export function isAllowedVerifierCommand(command: string, configuredCommands: string[] = []): boolean {
+export function isAllowedVerifierCommand(command: string): boolean {
   const trimmed = String(command ?? '').trim();
   if (!trimmed || trimmed.length > 500) return false;
   if (/[;&|><`$(){}\\\n\r]/.test(trimmed)) return false;
   const tokens = parseSimpleCommand(trimmed);
   if (!tokens || !tokens.length) return false;
   if (isStrictlyReadOnlyCommand(trimmed)) return true;
-  if (configuredCommands.some((c) => c && (c.trim() === trimmed || c.trim() === tokens.join(' ')))) return true;
   const base = tokens[0].replace(/\.exe$/i, '').toLowerCase();
   const args = tokens.slice(1);
   if (base === 'npm' || base === 'pnpm' || base === 'yarn') {
@@ -567,11 +566,6 @@ export class SubagentManager {
     if (input.signal.aborted) childAbort.abort();
     else input.signal.addEventListener('abort', onParentAbort, { once: true });
 
-    const configuredCommands = (() => {
-      const summary = loadProjectConfig(input.workspace).summary;
-      return [summary.testCommand, summary.buildCommand, summary.lintCommand].filter((c): c is string => Boolean(c));
-    })();
-
     const emitStep = (stepNumber: number, actionSummary: string, at: string): void => {
       trace.push({ stepNumber, actionSummary: actionSummary.slice(0, 240), at });
       this.deps.emit({
@@ -658,7 +652,7 @@ export class SubagentManager {
             } else {
               const outcome = await this.executeChildTool({
                 role, toolName: tc.name, args: parsedArgs, workspace: input.workspace, scope, files: this.deps.files,
-                git: this.deps.git, signal: childAbort.signal, configuredCommands, commandsRun,
+                git: this.deps.git, signal: childAbort.signal, commandsRun,
                 timeoutMs: Math.max(1, effective.timeoutMs - (Date.now() - startMs)),
               });
               toolResult = outcome.result;
@@ -756,7 +750,6 @@ export class SubagentManager {
     files: WorkspaceService;
     git: GitService;
     signal: AbortSignal;
-    configuredCommands: string[];
     commandsRun: SubagentCommandRun[];
     timeoutMs: number;
   }): Promise<{ result: unknown; actionSummary: string }> {
@@ -860,13 +853,13 @@ export class SubagentManager {
           return { result: { ok: false, error: { code: 'TOOL_NOT_ALLOWED', message: 'Only the verifier role can run verification commands.' } }, actionSummary: 'blocked run_verify_command' };
         }
         const command = typeof args.command === 'string' ? args.command.trim() : '';
-        if (!isAllowedVerifierCommand(command, input.configuredCommands)) {
+        if (!isAllowedVerifierCommand(command)) {
           return {
             result: {
               ok: false,
               error: {
                 code: 'COMMAND_NOT_ALLOWED',
-                message: 'That command is not on the read-only verification allowlist. Shell chaining, pipes, redirects and substitution are rejected. Use a test, typecheck, lint or configured check script.',
+                message: 'That command is not on the read-only verification allowlist. Shell chaining, pipes, redirects and substitution are rejected. Use a test, typecheck, lint or build script.',
               },
             },
             actionSummary: `blocked command: ${command.slice(0, 80)}`,

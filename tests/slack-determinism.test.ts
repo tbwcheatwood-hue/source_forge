@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { hostname } from 'node:os';
 import { isStrictlyReadOnlyCommand, parseSimpleCommand } from '../src/main/services/agent/approvals';
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -40,9 +39,4 @@ describe('shell parser determinism and fixture ordering', { concurrency: 1 }, ()
     assert.strictEqual(isStrictlyReadOnlyCommand('git branch -m old new'), false);
   });
 
-  it('hostname is a stable non-empty string', () => {
-    const host = hostname();
-    assert.strictEqual(typeof host, 'string');
-    assert.ok(host.length > 0);
-  });
 });

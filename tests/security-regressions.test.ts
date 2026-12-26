@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createLatestOnly } from '../src/renderer/lib';
+import { parseApprovalDecision, parseHunkDecisions, parseMemoryKind } from '../src/main/services/ipcInput';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel: string): string => readFileSync(join(root, rel), 'utf8');
@@ -30,16 +31,21 @@ describe('Security regression invariants', { concurrency: 1 }, () => {
     assert.match(main, /'will-redirect'/);
     assert.match(main, /target\.pathname === currentUrl\.pathname/);
     assert.match(main, /load\.catch\(\(\) => undefined\)/);
-    assert.match(main, /win\.loadURL\(rawUrl\)\.catch/);
+    assert.match(main, /await win\.loadURL\(rawUrl\)/);
+    assert.match(main, /win\.destroy\(\)/);
   });
 
-  it('IPC handlers validate renderer input', () => {
-    const main = read('src/main/index.ts');
-    assert.match(main, /Unknown memory kind\./);
-    assert.match(main, /isRecord\(patch\)/);
-    assert.match(main, /clamp\(c, 2, 500\)/);
-    assert.match(main, /clamp\(r, 1, 200\)/);
-    assert.match(main, /Approval input is invalid\./);
+  it('IPC input validators reject malformed approval, hunk and memory payloads', () => {
+    assert.equal(parseApprovalDecision(null), null);
+    assert.equal(parseApprovalDecision({ approvalId: '', decision: 'approve' }), null);
+    assert.equal(parseApprovalDecision({ approvalId: 'a1', decision: 'maybe' }), null);
+    assert.deepEqual(parseApprovalDecision({ approvalId: 'a1', decision: 'deny' }), { approvalId: 'a1', decision: 'deny' });
+    assert.equal(parseHunkDecisions(null), null);
+    assert.equal(parseHunkDecisions({ patchId: 'p', path: 'a.ts', decisions: ['accept', 'evil'] }), null);
+    assert.deepEqual(parseHunkDecisions({ patchId: 'p', path: 'a.ts', decisions: ['accept', 'reject'] }), { patchId: 'p', path: 'a.ts', decisions: ['accept', 'reject'] });
+    assert.equal(parseMemoryKind(null), null);
+    assert.equal(parseMemoryKind('drop table'), null);
+    assert.equal(parseMemoryKind('fix'), 'fix');
   });
 
   it('packaged resources are unpacked from asar and resolved at the resources root', () => {

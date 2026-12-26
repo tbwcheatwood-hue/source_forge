@@ -5,9 +5,10 @@ import type {
 } from '../../shared/contracts';
 import { DEFAULT_SETTINGS } from '../../shared/defaults';
 import { estimateTokens } from '../../shared/tokens';
-import { cleanError } from '../lib';
+import { cleanError, createLatestOnly } from '../lib';
 import { liveStore } from './liveStore';
 import { useControllerEvents } from './useControllerEvents';
+import { applyDiskRefreshToTab, applySavedTab, isCurrentWorkspace, markDirtyTabRefreshed } from './guards';
 import { useProviders } from './useProviders';
 
 export type MainTab = 'preview' | 'code' | 'changes' | 'terminal';
@@ -97,6 +98,8 @@ export function useController() {
   const tabsRef = useRef(openTabs);
   const settingsRef = useRef(settings);
   const detailRef = useRef(detail);
+  const taskGate = useRef(createLatestOnly()).current;
+  const workspaceGate = useRef(createLatestOnly()).current;
   activeWsRef.current = workspace;
   activeTaskRef.current = activeTaskId;
   tabsRef.current = openTabs;
@@ -118,17 +121,23 @@ export function useController() {
   void setModels;
 
   const loadTask = useCallback(async (taskId: string) => {
+    const token = taskGate.begin();
+    const ws = activeWsRef.current;
     const d = await api.tasks.get(taskId);
+    if (!taskGate.isCurrent(token)) return;
+    if (ws && activeWsRef.current?.id !== ws.id) return;
+    if (activeWsRef.current && d.task.workspaceId !== activeWsRef.current.id) return;
     activeTaskRef.current = d.task.id;
     setActiveTaskId(d.task.id);
     setDetail(d);
     setTasks((prev) => upsertTask(prev, d.task));
     const open = d.approvals.find((a) => a.status === 'pending');
     if (open) setPendingApproval(open);
-  }, [api]);
+  }, [api, taskGate]);
 
   const refreshTreeAndGit = useCallback(async (ws: Workspace) => {
     const [nextTree, nextGit] = await Promise.all([api.workspace.tree(ws.id), api.workspace.gitStatus(ws.id)]);
+    if (activeWsRef.current?.id !== ws.id) return;
     setTree(nextTree);
     setGitStatus(nextGit);
   }, [api]);
@@ -137,7 +146,8 @@ export function useController() {
     const ws = activeWsRef.current;
     if (!ws) return;
     try {
-      setChanges(await api.changes.list(ws.id));
+      const next = await api.changes.list(ws.id);
+      if (activeWsRef.current?.id === ws.id) setChanges(next);
     } catch (err) {
       toast('error', cleanError(err));
     }
@@ -150,7 +160,8 @@ export function useController() {
       return;
     }
     try {
-      setMemory(await api.memory.list(ws.id));
+      const next = await api.memory.list(ws.id);
+      if (activeWsRef.current?.id === ws.id) setMemory(next);
     } catch (err) {
       toast('error', cleanError(err));
     }
@@ -159,41 +170,52 @@ export function useController() {
   const refreshOpenTabsFromDisk = useCallback(async (paths?: string[]) => {
     const ws = activeWsRef.current;
     if (!ws) return;
-    const current = tabsRef.current;
-    let changed = false;
-    const next: OpenTab[] = [];
-    for (const tabItem of current) {
-      if (paths && !paths.includes(tabItem.path)) {
-        next.push(tabItem);
+    const wsId = ws.id;
+    const targets = tabsRef.current.filter((t) => !paths || paths.includes(t.path));
+    for (const snapshot of targets) {
+      if (snapshot.dirty) {
+        toast('warning', `${snapshot.path} changed on disk while you have unsaved edits. Reload it before saving.`);
+        setOpenTabs((prev) => {
+          const next = prev.map((t) => (t.path === snapshot.path ? markDirtyTabRefreshed(t) : t));
+          tabsRef.current = next;
+          return next;
+        });
         continue;
       }
-      if (tabItem.dirty) {
-        next.push({ ...tabItem, externalChange: true });
-        changed = true;
-        toast('warning', `${tabItem.path} changed on disk while you have unsaved edits. Reload it before saving.`);
-        continue;
-      }
+      let file: FileContent;
       try {
-        const file = await api.files.read(ws.id, tabItem.path);
-        if (file.sha256 !== tabItem.baseSha) changed = true;
-        next.push({ path: tabItem.path, content: file.content, savedContent: file.content, baseSha: file.sha256, dirty: false, externalChange: false });
+        file = await api.files.read(wsId, snapshot.path);
       } catch {
-        next.push(tabItem);
+        continue;
       }
+      if (!isCurrentWorkspace(activeWsRef.current?.id, wsId)) return;
+      setOpenTabs((prev) => {
+        // Never overwrite edits typed or saved while this read was in flight.
+        const next = prev.map((t) => applyDiskRefreshToTab(t, snapshot, file));
+        tabsRef.current = next;
+        return next;
+      });
     }
-    if (changed) setOpenTabs(next);
   }, [api, toast]);
 
-  const hydrateWorkspace = useCallback(async (ws: Workspace, b?: Bootstrap) => {
+  const hydrateWorkspace = useCallback(async (ws: Workspace, b?: Bootstrap, token?: number) => {
+    const currentToken = token ?? workspaceGate.begin();
+    taskGate.begin(); // Invalidates any task detail request for the previous workspace.
     activeWsRef.current = ws;
     setWorkspace(ws);
     suppressAutoSelectRef.current = false;
     setOpenTabs([]);
+    tabsRef.current = [];
     setActiveFile(null);
     setPendingReveal(null);
     setPendingApproval(null);
     setRollbackNotice(null);
+    setTree([]);
+    setGitStatus(null);
     setChanges([]);
+    setTasks([]);
+    setMemory([]);
+    setPreviewCommands([]);
     setDetail(null);
     setActiveTaskId(null);
     activeTaskRef.current = null;
@@ -203,6 +225,7 @@ export function useController() {
         api.runner.status(ws.id), api.workspace.previewCommands(ws.id), api.bridge.status(ws.id), api.memory.list(ws.id),
         api.workspace.approvalRules(ws.id),
       ]);
+      if (!workspaceGate.isCurrent(currentToken) || activeWsRef.current?.id !== ws.id) return;
       setTree(nextTree);
       setGitStatus(nextGit);
       setChanges(nextChanges);
@@ -217,9 +240,9 @@ export function useController() {
         await loadTask(latest.id);
       }
     } catch (err) {
-      toast('error', cleanError(err));
+      if (workspaceGate.isCurrent(currentToken)) toast('error', cleanError(err));
     }
-  }, [api, loadTask, toast]);
+  }, [api, loadTask, toast, workspaceGate, taskGate]);
 
   const applyBootstrap = useCallback(async (b: Bootstrap) => {
     settingsRef.current = b.settings;
@@ -275,14 +298,17 @@ export function useController() {
       const dir = await api.app.chooseDirectory('open');
       if (!dir) return;
       if (!confirmDiscardDirtyTabs()) return;
+      const token = workspaceGate.begin();
       setBusy(true);
       const ws = await api.app.openWorkspace(dir);
       const b = await api.app.bootstrap();
+      if (!workspaceGate.isCurrent(token)) return;
       settingsRef.current = b.settings;
       setSettings(b.settings);
       setWorkspaces(b.workspaces);
       setBridge(b.bridge);
-      await hydrateWorkspace(ws, b);
+      await hydrateWorkspace(ws, b, token);
+      if (!workspaceGate.isCurrent(token)) return;
       setTab('preview');
       toast('success', `Opened ${ws.name}`);
     } catch (err) {
@@ -290,47 +316,54 @@ export function useController() {
     } finally {
       setBusy(false);
     }
-  }, [api, confirmDiscardDirtyTabs, hydrateWorkspace, toast]);
+  }, [api, confirmDiscardDirtyTabs, hydrateWorkspace, toast, workspaceGate]);
 
   const openWorkspaceByPath = useCallback(async (path: string) => {
     try {
       if (path !== activeWsRef.current?.path && !confirmDiscardDirtyTabs()) return;
+      const token = workspaceGate.begin();
       setBusy(true);
       const ws = await api.app.openWorkspace(path);
       const b = await api.app.bootstrap();
+      if (!workspaceGate.isCurrent(token)) return;
       settingsRef.current = b.settings;
       setSettings(b.settings);
       setWorkspaces(b.workspaces);
       setBridge(b.bridge);
-      await hydrateWorkspace(ws, b);
-      setTab('preview');
+      await hydrateWorkspace(ws, b, token);
+      if (workspaceGate.isCurrent(token)) setTab('preview');
     } catch (err) {
       toast('error', cleanError(err));
     } finally {
       setBusy(false);
     }
-  }, [api, confirmDiscardDirtyTabs, hydrateWorkspace, toast]);
+  }, [api, confirmDiscardDirtyTabs, hydrateWorkspace, toast, workspaceGate]);
 
   const createProject = useCallback(async (name: string, parentDir: string, template: string): Promise<Workspace> => {
     if (!confirmDiscardDirtyTabs()) throw new Error('Keep or save your open file edits before creating a new project.');
+    const token = workspaceGate.begin();
     const ws = await api.app.createProject({ name, parentDir, template: template as Parameters<typeof api.app.createProject>[0]['template'] });
     const b = await api.app.bootstrap();
+    if (!workspaceGate.isCurrent(token)) return ws;
     settingsRef.current = b.settings;
     setSettings(b.settings);
     setWorkspaces(b.workspaces);
     setBridge(b.bridge);
-    await hydrateWorkspace(ws, b);
-    setTab('preview');
+    await hydrateWorkspace(ws, b, token);
+    if (workspaceGate.isCurrent(token)) setTab('preview');
     toast('success', `Created ${ws.name}`);
     return ws;
-  }, [api, confirmDiscardDirtyTabs, hydrateWorkspace, toast]);
+  }, [api, confirmDiscardDirtyTabs, hydrateWorkspace, toast, workspaceGate]);
 
   const closeProject = useCallback(async () => {
     if (!confirmDiscardDirtyTabs()) return;
+    const token = workspaceGate.begin();
+    taskGate.begin();
     try {
       const previousId = activeWsRef.current?.id;
       await api.app.closeWorkspace();
       const b = await api.app.bootstrap();
+      if (!workspaceGate.isCurrent(token)) return;
       settingsRef.current = b.settings;
       setSettings(b.settings);
       setWorkspaces(b.workspaces);
@@ -344,6 +377,7 @@ export function useController() {
       setGitStatus(null);
       setChanges([]);
       setOpenTabs([]);
+      tabsRef.current = [];
       setActiveFile(null);
       setPreviewCommands([]);
       setBridge(b.bridge);
@@ -353,7 +387,7 @@ export function useController() {
     } catch (err) {
       toast('error', cleanError(err));
     }
-  }, [api, confirmDiscardDirtyTabs, toast]);
+  }, [api, confirmDiscardDirtyTabs, toast, workspaceGate, taskGate]);
 
   const refreshWorkspaceTree = useCallback(async () => {
     const ws = activeWsRef.current;
@@ -395,23 +429,31 @@ export function useController() {
   }, [loadTask, toast]);
 
   const newTask = useCallback(() => {
+    taskGate.begin();
     suppressAutoSelectRef.current = true;
     activeTaskRef.current = null;
     setActiveTaskId(null);
     setDetail(null);
-  }, []);
+  }, [taskGate]);
 
   const sendTask = useCallback(async (goal: string, mode: TaskMode, attachments: Attachment[]) => {
     const ws = activeWsRef.current;
     if (!ws) throw new Error('Open a project first.');
     suppressAutoSelectRef.current = false;
+    const token = taskGate.begin();
     const result = await api.tasks.send({ taskId: activeTaskRef.current ?? undefined, workspaceId: ws.id, goal, mode, attachments });
+    if (activeWsRef.current?.id !== ws.id) return;
+    if (!taskGate.isCurrent(token)) {
+      setTasks((prev) => upsertTask(prev, result.task));
+      return;
+    }
     activeTaskRef.current = result.task.id;
     setActiveTaskId(result.task.id);
     setTasks((prev) => upsertTask(prev, result.task));
     const d = await api.tasks.get(result.task.id);
+    if (!taskGate.isCurrent(token) || activeWsRef.current?.id !== ws.id || d.task.workspaceId !== ws.id) return;
     setDetail(d);
-  }, [api]);
+  }, [api, taskGate]);
 
   const pauseTask = useCallback(async () => {
     const id = activeTaskRef.current;
@@ -602,18 +644,22 @@ export function useController() {
   const openFile = useCallback(async (path: string, options?: { line?: number; switchTab?: boolean }) => {
     const ws = activeWsRef.current;
     if (!ws) return;
+    const wsId = ws.id;
     try {
       let existing = tabsRef.current.find((t) => t.path === path);
       if (!existing) {
-        const file: FileContent = await api.files.read(ws.id, path);
+        const file: FileContent = await api.files.read(wsId, path);
+        if (activeWsRef.current?.id !== wsId) return;
         if (file.binary) {
           toast('info', `${path} looks like a binary file and cannot be shown in the text editor.`);
           return;
         }
-        existing = { path: file.path, content: file.content, savedContent: file.content, baseSha: file.sha256, dirty: false, externalChange: false };
-        const next = [...tabsRef.current, existing];
-        tabsRef.current = next;
-        setOpenTabs(next);
+        existing = tabsRef.current.find((t) => t.path === path) ?? { path: file.path, content: file.content, savedContent: file.content, baseSha: file.sha256, dirty: false, externalChange: false };
+        if (!tabsRef.current.some((t) => t.path === existing!.path)) {
+          const next = [...tabsRef.current, existing];
+          tabsRef.current = next;
+          setOpenTabs(next);
+        }
       }
       setActiveFile(existing.path);
       if (options?.line) setPendingReveal({ path: existing.path, line: options.line, nonce: Date.now() });
@@ -633,9 +679,16 @@ export function useController() {
     if (!ws || !targetPath) return false;
     const tabItem = tabsRef.current.find((t) => t.path === targetPath);
     if (!tabItem) return false;
+    const wsId = ws.id;
     try {
-      const saved = await api.files.write(ws.id, tabItem.path, tabItem.content, tabItem.baseSha);
-      setOpenTabs((prev) => prev.map((t) => (t.path === tabItem.path ? { ...t, content: saved.content, savedContent: saved.content, baseSha: saved.sha256, dirty: false, externalChange: false } : t)));
+      const saved = await api.files.write(wsId, tabItem.path, tabItem.content, tabItem.baseSha);
+      if (!isCurrentWorkspace(activeWsRef.current?.id, wsId)) return false;
+      setOpenTabs((prev) => {
+        // Keep text typed while the save was in flight; it stays dirty against what was saved.
+        const next = applySavedTab(prev, tabItem.path, saved);
+        tabsRef.current = next;
+        return next;
+      });
       toast('success', `Saved ${tabItem.path}`);
       void refreshTreeAndGit(ws);
       return true;
@@ -648,9 +701,15 @@ export function useController() {
   const reloadTab = useCallback(async (path: string) => {
     const ws = activeWsRef.current;
     if (!ws) return;
+    const wsId = ws.id;
     try {
-      const file = await api.files.read(ws.id, path);
-      setOpenTabs((prev) => prev.map((t) => (t.path === path ? { path: file.path, content: file.content, savedContent: file.content, baseSha: file.sha256, dirty: false, externalChange: false } : t)));
+      const file = await api.files.read(wsId, path);
+      if (activeWsRef.current?.id !== wsId) return;
+      setOpenTabs((prev) => {
+        const next = prev.map((t) => (t.path === path ? { path: file.path, content: file.content, savedContent: file.content, baseSha: file.sha256, dirty: false, externalChange: false } : t));
+        tabsRef.current = next;
+        return next;
+      });
       toast('info', `Reloaded ${path} from disk.`);
     } catch (err) {
       toast('error', cleanError(err));

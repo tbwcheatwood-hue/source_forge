@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, unlinkSync } from 'node:fs';
+import { dirname, sep } from 'node:path';
 import type {
   ApprovalRequest,
   ApprovalRules,
@@ -421,7 +421,19 @@ export class Store {
     };
   }
 
+  private deleteRawOutputFiles(paths: (string | null)[]): void {
+    for (const path of paths) {
+      if (!path || !path.includes(`${sep}tool-output${sep}`)) continue;
+      try {
+        unlinkSync(path);
+      } catch {
+        /* already removed */
+      }
+    }
+  }
+
   deleteTask(id: string): void {
+    const rawPaths = (this.db.prepare('SELECT raw_output_path FROM receipts WHERE task_id = ? AND raw_output_path IS NOT NULL').all(id) as { raw_output_path: string | null }[]).map((r) => r.raw_output_path);
     this.transaction(() => {
       for (const table of ['messages', 'receipts', 'approvals', 'checkpoints', 'turn_checkpoints', 'subagent_runs', 'patches', 'tasks']) {
         const col = table === 'tasks' ? 'id' : table === 'subagent_runs' ? 'conversation_id' : 'task_id';
@@ -429,6 +441,7 @@ export class Store {
       }
       this.gcCheckpointBlobs();
     });
+    this.deleteRawOutputFiles(rawPaths);
   }
 
   // ---- subagent runs ----------------------------------------------------
@@ -675,7 +688,9 @@ export class Store {
   }
 
   deleteReceiptsFrom(taskId: string, startedAt: string): void {
+    const rawPaths = (this.db.prepare('SELECT raw_output_path FROM receipts WHERE task_id = ? AND started_at >= ? AND raw_output_path IS NOT NULL').all(taskId, startedAt) as { raw_output_path: string | null }[]).map((r) => r.raw_output_path);
     this.db.prepare('DELETE FROM receipts WHERE task_id = ? AND started_at >= ?').run(taskId, startedAt);
+    this.deleteRawOutputFiles(rawPaths);
   }
 
   countAppliedPatchFiles(taskId: string): number {

@@ -4,7 +4,6 @@ import type {
 import type { Store } from '../../db';
 import { argsHash, newId, nowIso } from '../../util';
 import type { BridgeElicitation } from '../mcp';
-import { defaultApprovalRules } from '../projectConfig';
 
 /**
  * Strict allowlist for read-only shell commands. Any chaining, redirection,
@@ -105,9 +104,12 @@ export function pathMatchesWriteDirs(relPath: string, dirs: string[]): boolean {
   return false;
 }
 
-/** Saved workspace rules merged with the project's default approval presets. */
-export function resolveApprovalRules(store: Store, workspace: { id: string; path: string }): ApprovalRules {
-  return store.getApprovalRules(workspace.id) ?? defaultApprovalRules(workspace);
+/**
+ * Approval rules come only from what the operator explicitly saved for this workspace.
+ * A repository's .sourceforge.json approval presets are untrusted suggestions and never grant approval.
+ */
+export function resolveApprovalRules(store: Store, workspace: { id: string; path?: string }): ApprovalRules {
+  return store.getApprovalRules(workspace.id) ?? { autoApproveReadOnlyShell: false, autoApproveWriteDirs: [] };
 }
 
 export class ApprovalCoordinator {
@@ -136,6 +138,8 @@ export class ApprovalCoordinator {
   }): Promise<boolean> {
     const { store, emit } = this.deps;
     const { taskId, receipt, approval, run } = input;
+    // Register the waiter before emitting approval:new so an immediate decision is never lost.
+    const decision = this.waitForApproval(approval);
     store.createApproval(approval);
     store.updateReceipt(receipt.id, { approvalId: approval.id, status: 'pending_approval' });
     receipt.approvalId = approval.id;
@@ -143,7 +147,7 @@ export class ApprovalCoordinator {
     store.updateTask(taskId, { state: 'waiting_for_approval', error: null });
     emit({ type: 'approval:new', approval, taskId });
     this.emitTaskAndDetail(taskId);
-    const approved = await this.waitForApproval(approval);
+    const approved = await decision;
     if (run.stopReason) return false;
     if (approved) {
       store.updateReceipt(receipt.id, { status: 'running' });
@@ -187,8 +191,14 @@ export class ApprovalCoordinator {
     request: BridgeElicitation,
     taskId: string,
     taskProjectRoot: string,
+    options: { markWaiting?: boolean } = {},
   ): Promise<{ action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }> {
     const { store, emit } = this.deps;
+    const markWaiting = options.markWaiting === true;
+    if (markWaiting) {
+      store.updateTask(taskId, { state: 'waiting_for_approval', error: null });
+      this.emitTaskAndDetail(taskId);
+    }
     const approval: ApprovalRequest = {
       id: newId('appr'), taskId, toolCallId: null, kind: 'elicitation', toolName: 'bridge/elicitation', bridgeTool: 'elicitation/create',
       argumentsJson: JSON.stringify({ message: request.message, requestedSchema: request.requestedSchema }),
@@ -196,9 +206,19 @@ export class ApprovalCoordinator {
       workspaceId, workspacePath: taskProjectRoot, summary: `Bridge requests operator confirmation: ${request.message.slice(0, 300)}`,
       risk: 'external', files: [], command: null, createdAt: nowIso(), decidedAt: null, status: 'pending',
     };
+    // Register the waiter before emitting approval:new so an immediate decision is never lost.
+    const decision = this.waitForApproval(approval);
     store.createApproval(approval);
     emit({ type: 'approval:new', approval, taskId });
-    const approved = await this.waitForApproval(approval);
+    const approved = await decision;
+    this.waiters.delete(approval.id);
+    if (markWaiting) {
+      const current = store.getTask(taskId);
+      if (current?.state === 'waiting_for_approval') {
+        store.updateTask(taskId, { state: 'executing', error: null });
+        this.emitTaskAndDetail(taskId);
+      }
+    }
     return approved ? { action: 'accept', content: {} } : { action: 'decline' };
   }
 }

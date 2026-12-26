@@ -3,6 +3,7 @@ import type {
   AppEvent, BridgeStatus, ConnectionTest, ProviderKind, SourceForgeApi, TaskDetail, TaskSummary, Workspace,
 } from '../../shared/contracts';
 import { liveStore } from './liveStore';
+import { isActiveWorkspaceEvent } from './guards';
 
 export interface ControllerEventsDeps {
   api: SourceForgeApi;
@@ -40,6 +41,7 @@ export function useControllerEvents(deps: ControllerEventsDeps): void {
       switch (ev.type) {
         case 'task:update': {
           if (ev.task) {
+            if (!isActiveWorkspaceEvent(active?.id, ev.task.workspaceId)) break;
             setTasks((prev) => {
               const next = prev.filter((t) => t.id !== ev.task!.id);
               next.unshift(ev.task!);
@@ -52,6 +54,7 @@ export function useControllerEvents(deps: ControllerEventsDeps): void {
               liveStore.clearStream(ev.task.id);
             }
           } else if (ev.taskId) {
+            if (!isActiveWorkspaceEvent(active?.id, ev.workspaceId)) break;
             setTasks((prev) => prev.filter((t) => t.id !== ev.taskId));
             liveStore.clearStream(ev.taskId);
             liveStore.clearSubagents(ev.taskId);
@@ -118,7 +121,7 @@ export function useControllerEvents(deps: ControllerEventsDeps): void {
             activeTaskRef.current = ev.approval.taskId;
             setActiveTaskId(ev.approval.taskId);
             suppressAutoSelectRef.current = false;
-            void api.tasks.get(ev.approval.taskId).then((d) => setDetail(d)).catch(() => undefined);
+            void loadTask(ev.approval.taskId).catch(() => undefined);
           }
           break;
         }

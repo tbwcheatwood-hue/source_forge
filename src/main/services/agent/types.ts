@@ -20,6 +20,10 @@ export interface AgentDeps {
 export interface ActiveRun {
   abort: AbortController;
   stopReason: 'pause' | 'stop' | null;
+  /** Set while a Bridge call that Source Forge already approved is in flight. */
+  bridgeApproval?: { tool: string; workspaceId: string } | null;
+  /** The Bridge build_run currently in flight for this run, so a hard stop can call build_cancel. */
+  activeBridgeRun?: { workspaceId: string; runId: string } | null;
 }
 
 export interface ToolOutcome {

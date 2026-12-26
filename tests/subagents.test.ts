@@ -168,8 +168,9 @@ describe('Subagent depth-1 and read-only guardrails', { concurrency: 1 }, () => 
       'git push', 'git commit -m x', 'npm run test -- --reporter=evil', 'bash -c ls', 'sh script.sh',
     ];
     for (const cmd of rejected) assert.strictEqual(isAllowedVerifierCommand(cmd), false, `expected rejected: ${cmd}`);
-    assert.strictEqual(isAllowedVerifierCommand('node scripts/check.js', ['node scripts/check.js']), true);
-    assert.strictEqual(isAllowedVerifierCommand('node scripts/check.js && rm x', ['node scripts/check.js && rm x']), false);
+    // Repository config cannot expand the verifier allowlist.
+    assert.strictEqual(isAllowedVerifierCommand('node scripts/check.js'), false);
+    assert.strictEqual(isAllowedVerifierCommand('node scripts/check.js && rm x'), false);
   });
 
   it('verifier records real command exit codes and trims failures', async (t) => {

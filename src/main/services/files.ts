@@ -64,35 +64,33 @@ export class WorkspaceService {
     const out: TreeEntry[] = [];
     const walk = (dir: string, depth: number): void => {
       if (out.length >= MAX_TREE) return;
-      let children: string[];
+      let entries: import('node:fs').Dirent[];
       try {
-        children = readdirSync(dir);
+        entries = readdirSync(dir, { withFileTypes: true });
       } catch {
         return;
       }
       const dirs: string[] = [];
       const files: string[] = [];
-      for (const name of children) {
+      for (const entry of entries) {
+        const name = entry.name;
         if (HIDDEN_DIRS.has(name)) continue;
         if (ignored.some((ig) => name === ig || posixRel(root, join(dir, name)) === ig)) continue;
-        let st;
-        try {
-          st = statSync(join(dir, name));
-        } catch {
-          continue;
-        }
-        if (st.isDirectory()) dirs.push(name);
-        else if (st.isFile() && !isProtectedRel(posixRel(root, join(dir, name)), ignored)) files.push(name);
+        // Directory entries avoid one stat per child; symlinks are skipped so a link cannot leak outside files.
+        if (entry.isDirectory()) dirs.push(name);
+        else if (entry.isFile() && !isProtectedRel(posixRel(root, join(dir, name)), ignored)) files.push(name);
+        if (dirs.length + files.length >= MAX_TREE) break;
       }
       dirs.sort((a, b) => a.localeCompare(b));
       files.sort((a, b) => a.localeCompare(b));
       for (const name of dirs) {
+        if (out.length >= MAX_TREE) return;
         const abs = join(dir, name);
         out.push({ path: posixRel(root, abs), name, type: 'directory', depth });
         if (depth + 1 <= maxDepth) walk(abs, depth + 1);
-        if (out.length >= MAX_TREE) return;
       }
       for (const name of files) {
+        if (out.length >= MAX_TREE) return;
         const abs = join(dir, name);
         let size = 0;
         try {
@@ -101,7 +99,6 @@ export class WorkspaceService {
           /* ignore */
         }
         out.push({ path: posixRel(root, abs), name, type: 'file', depth, size });
-        if (out.length >= MAX_TREE) return;
       }
     };
     walk(root, 0);

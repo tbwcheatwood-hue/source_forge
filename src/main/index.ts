@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage, session } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage } from 'electron';
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -8,15 +8,18 @@ import type {
   AppEvent, AppSettings, ApprovalRules, Attachment, Bootstrap, MemoryEntry, PreviewSession, ProviderConfig, ProviderKind, RewindResult, SourceForgeApi,
   TaskMode, ToolchainInfo, Workspace,
 } from '../shared/contracts';
-import { DEFAULT_SETTINGS, isLoopbackUrl, SUPPORTED_OPERATIONS } from '../shared/defaults';
+import { isLoopbackUrl } from '../shared/defaults';
+import { decodeSettingsFromStorage, defaultSettings, deepMerge, encodeSettingsForStorage, isRecord, sanitizeSettings } from './services/settings';
 import { Store } from './db';
 import { AgentService } from './services/agent';
 import { createProject, GitService, WorkspaceService } from './services/files';
+import { recoverTurnCheckpointJournals } from './services/checkpoints';
 import { BridgeManager } from './services/mcp';
 import { detectPreviewCommands, ProcessRunner, TerminalManager } from './services/processes';
-import { ProviderError, ProviderService } from './services/providers';
+import { ProviderService } from './services/providers';
+import { parseApprovalDecision, parseHunkDecisions, parseMemoryKind } from './services/ipcInput';
 import { defaultApprovalRules, summarizeProjectConfig } from './services/projectConfig';
-import { clamp, dataDir, defaultProjectsDir, expandHome, isDirectory, isInside, newId, nowIso, readTextIfExists, redactSecrets, resolveHomePath, sha256 } from './util';
+import { clamp, createSerialQueue, dataDir, defaultProjectsDir, isDirectory, newId, nowIso, redactSecrets, resolveHomePath, safePathEnv, sha256 } from './util';
 
 const execFileAsync = promisify(execFile);
 
@@ -42,55 +45,6 @@ let quitCleanupStarted = false;
 let quitComplete = false;
 let shuttingDown = false;
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-}
-
-function deepMerge<T>(base: T, patch: unknown): T {
-  if (!isRecord(base) || !isRecord(patch)) return (patch === undefined ? base : patch) as T;
-  const out: Record<string, unknown> = { ...base };
-  for (const [key, value] of Object.entries(patch)) {
-    if (value === undefined) continue;
-    if (isRecord(out[key]) && isRecord(value)) out[key] = deepMerge(out[key], value);
-    else if (Array.isArray(value)) out[key] = value.slice();
-    else out[key] = value;
-  }
-  return out as T;
-}
-
-function sanitizeSettings(input: AppSettings): AppSettings {
-  const s = input;
-  s.provider = s.provider === 'temuborg' ? 'temuborg' : 'lmstudio';
-  for (const kind of ['lmstudio', 'temuborg'] as ProviderKind[]) {
-    const p = s.providers[kind];
-    const fallback = DEFAULT_SETTINGS.providers[kind];
-    const baseUrl = typeof p.baseUrl === 'string' && p.baseUrl.trim() ? p.baseUrl.trim() : fallback.baseUrl;
-    p.baseUrl = /^https?:\/\//i.test(baseUrl) ? baseUrl.replace(/\/+$/, '') : `http://${baseUrl.replace(/\/+$/, '')}`;
-    p.apiKey = typeof p.apiKey === 'string' ? p.apiKey : '';
-    p.model = typeof p.model === 'string' ? p.model : '';
-    p.contextTokens = clamp(Number(p.contextTokens), 2048, 131072);
-    p.temperature = Math.min(1.5, Math.max(0, Number.isFinite(Number(p.temperature)) ? Number(p.temperature) : 0));
-    p.supportsVision = Boolean(p.supportsVision);
-  }
-  s.bridge.command = typeof s.bridge.command === 'string' ? s.bridge.command.trim() : '';
-  s.bridge.writeEnabled = Boolean(s.bridge.writeEnabled);
-  s.bridge.allowedOperations = Array.from(new Set((Array.isArray(s.bridge.allowedOperations) ? s.bridge.allowedOperations : []).filter((o) => (SUPPORTED_OPERATIONS as readonly string[]).includes(o))));
-  s.agent.maxIterations = clamp(Number(s.agent.maxIterations), 1, 30);
-  s.agent.maxMinutes = clamp(Number(s.agent.maxMinutes), 1, 60);
-  s.agent.maxToolCalls = clamp(Number(s.agent.maxToolCalls), 1, 100);
-  s.agent.maxOutputTokens = clamp(Number(s.agent.maxOutputTokens), 256, 16384);
-  if (!isRecord(s.subagents)) s.subagents = { ...DEFAULT_SETTINGS.subagents };
-  // Subagents are an optional enhancement. Default OFF and stay OFF unless the operator turns them on.
-  s.subagents.enabled = s.subagents.enabled === undefined ? false : Boolean(s.subagents.enabled);
-  s.subagents.maxConcurrent = clamp(Number(s.subagents.maxConcurrent), 1, 3);
-  s.subagents.timeoutMs = clamp(Number(s.subagents.timeoutMs), 5000, 600000);
-  s.subagents.maxSteps = clamp(Number(s.subagents.maxSteps ?? DEFAULT_SETTINGS.subagents.maxSteps), 1, 8);
-  s.subagents.returnBudgetTokens = clamp(Number(s.subagents.returnBudgetTokens ?? DEFAULT_SETTINGS.subagents.returnBudgetTokens), 200, 4000);
-  s.appearance.theme = s.appearance.theme === 'light' ? 'light' : s.appearance.theme === 'system' ? 'system' : 'dark';
-  s.visionEnabled = Boolean(s.visionEnabled);
-  s.onboardingComplete = Boolean(s.onboardingComplete);
-  return s;
-}
 
 function encryptSecret(value: string): string {
   if (!value) return '';
@@ -109,29 +63,7 @@ function decryptSecret(value: string): string {
   }
 }
 
-function decryptSettingsPayload(raw: string | null): AppSettings | null {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as { providers?: Record<string, { apiKey?: string }> };
-    if (parsed?.providers) {
-      for (const kind of ['lmstudio', 'temuborg'] as const) {
-        const provider = parsed.providers[kind];
-        if (provider && typeof provider.apiKey === 'string') provider.apiKey = decryptSecret(provider.apiKey);
-      }
-    }
-    return sanitizeSettings(deepMerge(DEFAULT_SETTINGS, parsed));
-  } catch {
-    return null;
-  }
-}
 
-function settingsForStorage(input: AppSettings): AppSettings {
-  const clone = JSON.parse(JSON.stringify(input)) as AppSettings;
-  for (const kind of ['lmstudio', 'temuborg'] as const) {
-    clone.providers[kind].apiKey = encryptSecret(input.providers[kind].apiKey);
-  }
-  return clone;
-}
 
 function redactSettings(input: AppSettings): AppSettings {
   const clone = JSON.parse(JSON.stringify(input)) as AppSettings;
@@ -142,14 +74,11 @@ function redactSettings(input: AppSettings): AppSettings {
 }
 
 function loadSettings(): AppSettings {
-  const raw = store.getMeta('settings');
-  const decrypted = decryptSettingsPayload(raw);
-  if (decrypted) return decrypted;
-  return sanitizeSettings(deepMerge(DEFAULT_SETTINGS, {}));
+  return decodeSettingsFromStorage(store.getMeta('settings'), decryptSecret) ?? defaultSettings();
 }
 
 function saveSettings(): void {
-  store.setMeta('settings', JSON.stringify(settingsForStorage(settings)));
+  store.setMeta('settings', encodeSettingsForStorage(settings, encryptSecret));
 }
 
 function emit(event: AppEvent): void {
@@ -192,8 +121,14 @@ async function connectBridge(workspaceId: string): Promise<ReturnType<BridgeMana
   return bridge.getStatus(workspaceId);
 }
 
-async function openWorkspace(rawPath: string): Promise<Workspace> {
-  const path = rawPath && rawPath.trim() ? resolveHomePath(rawPath) : '';
+const serializeWorkspaceOp = createSerialQueue();
+
+function openWorkspace(rawPath: string): Promise<Workspace> {
+  return serializeWorkspaceOp(() => openWorkspaceNow(rawPath));
+}
+
+async function openWorkspaceNow(rawPath: string): Promise<Workspace> {
+  const path = typeof rawPath === 'string' && rawPath.trim() ? resolveHomePath(rawPath) : '';
   if (!path || !isDirectory(path)) throw new Error('Choose an existing project folder.');
   const real = realpathSync(path);
   const id = `ws_${sha256(real).slice(0, 12)}`;
@@ -218,7 +153,11 @@ async function openWorkspace(rawPath: string): Promise<Workspace> {
   return out;
 }
 
-async function closeWorkspace(): Promise<void> {
+function closeWorkspace(): Promise<void> {
+  return serializeWorkspaceOp(() => closeWorkspaceNow());
+}
+
+async function closeWorkspaceNow(): Promise<void> {
   const ws = activeWorkspace();
   if (!ws) return;
   for (const task of store.listTasks(ws.id)) {
@@ -260,7 +199,7 @@ function versionLine(stdout: string): string | null {
 
 async function probeTool(command: string, args: string[]): Promise<string | null> {
   try {
-    const { stdout, stderr } = await execFileAsync(command, args, { timeout: 2500, env: { ...process.env, PATH: `${join(homedir(), '.local', 'bin')}:${join(homedir(), '.cargo', 'bin')}:/usr/local/bin:/usr/bin:/bin` } });
+    const { stdout, stderr } = await execFileAsync(command, args, { timeout: 2500, env: { ...process.env, PATH: safePathEnv(process.platform, process.env.PATH ?? process.env.Path, homedir()) } });
     return versionLine(stdout || stderr);
   } catch {
     return null;
@@ -294,8 +233,8 @@ async function detectToolchains(): Promise<ToolchainInfo[]> {
 }
 
 function setupIpc(): void {
-  const handle = (channel: string, fn: (...args: any[]) => unknown) => {
-    ipcMain.handle(channel, async (_event, ...args) => fn(...args));
+  const handle = (channel: string, fn: (...args: never[]) => unknown) => {
+    ipcMain.handle(channel, async (_event, ...args: unknown[]) => fn(...(args as never[])));
   };
 
   handle('app:bootstrap', () => bootstrap());
@@ -328,6 +267,7 @@ function setupIpc(): void {
   });
   handle('app:openWorkspace', (path: string) => openWorkspace(path));
   handle('app:closeWorkspace', () => closeWorkspace());
+  handle('app:openPreviewWindow', (url: string) => openPreviewWindow(String(url ?? '')));
   ipcMain.on('app:windowControl', (_event, action: string) => {
     if (!mainWindow) return;
     if (action === 'minimize') mainWindow.minimize();
@@ -335,9 +275,9 @@ function setupIpc(): void {
     else if (action === 'close') mainWindow.close();
   });
 
-  handle('settings:update', async (patch: Record<string, unknown>) => {
+  handle('settings:update', async (patch: unknown) => {
     const previous = settings;
-    const cleanPatch = isRecord(patch) ? JSON.parse(JSON.stringify(patch)) : {};
+    const cleanPatch: Record<string, unknown> = isRecord(patch) ? JSON.parse(JSON.stringify(patch)) as Record<string, unknown> : {};
     if (isRecord(cleanPatch?.providers)) {
       for (const kind of ['lmstudio', 'temuborg']) {
         const providerPatch = (cleanPatch.providers as Record<string, Record<string, unknown>>)[kind];
@@ -439,10 +379,9 @@ function setupIpc(): void {
   handle('tasks:pause', (taskId: string) => agents.pause(taskId));
   handle('tasks:resume', (taskId: string) => agents.resume(taskId));
   handle('tasks:resolveApproval', (input: unknown) => {
-    if (!isRecord(input) || typeof input.approvalId !== 'string' || (input.decision !== 'approve' && input.decision !== 'deny')) {
-      throw new Error('Approval input is invalid.');
-    }
-    return agents.resolveApproval({ approvalId: input.approvalId, decision: input.decision });
+    const parsed = parseApprovalDecision(input);
+    if (!parsed) throw new Error('Approval input is invalid.');
+    return agents.resolveApproval(parsed);
   });
   handle('tasks:reconcile', (taskId: string, action: 'continue' | 'cancel') => agents.reconcile(taskId, action));
   handle('tasks:remove', (taskId: string) => {
@@ -450,22 +389,17 @@ function setupIpc(): void {
     if (!task) return;
     if (agents.isRunning(taskId)) throw new Error('Stop the task before removing it.');
     store.deleteTask(taskId);
-    emit({ type: 'task:update', taskId });
+    emit({ type: 'task:update', taskId, workspaceId: task.workspaceId });
   });
   handle('tasks:compact', (taskId: string) => agents.compactTask(taskId));
   handle('tasks:rewind', (taskId: string, turnId: string): Promise<RewindResult> => agents.rewindTask(taskId, String(turnId ?? '')));
 
   handle('changes:list', (workspaceId: string) => agents.refreshPatchStaleness(requireWorkspace(workspaceId)));
   handle('changes:rollback', (patchId: string) => agents.rollbackPatch(patchId));
-  handle('changes:applyHunks', (input: { patchId: string; path: string; decisions: ('accept' | 'reject')[] }) => {
-    if (!isRecord(input) || typeof input.patchId !== 'string' || typeof input.path !== 'string' || !Array.isArray(input.decisions)) {
-      throw new Error('Hunk decision input is invalid.');
-    }
-    return agents.applyPatchHunks({
-      patchId: input.patchId,
-      path: input.path,
-      decisions: input.decisions.map((d) => (d === 'reject' ? 'reject' : 'accept')),
-    });
+  handle('changes:applyHunks', (input: unknown) => {
+    const parsed = parseHunkDecisions(input);
+    if (!parsed) throw new Error('Hunk decision input is invalid.');
+    return agents.applyPatchHunks(parsed);
   });
 
   handle('terminal:create', (input: { workspaceId: string; cwd?: string; title?: string }) => terminals.create(input));
@@ -499,8 +433,7 @@ function setupIpc(): void {
   handle('memory:list', (workspaceId: string) => store.listMemory(requireWorkspace(workspaceId).id));
   handle('memory:add', (input: { workspaceId: string; kind: MemoryEntry['kind']; title: string; content: string; provenance?: string }) => {
     requireWorkspace(input.workspaceId);
-    const kinds = ['decision', 'pattern', 'command', 'fix', 'limitation', 'rule', 'note'];
-    if (!kinds.includes(input.kind)) throw new Error('Unknown memory kind.');
+    if (!parseMemoryKind(input.kind)) throw new Error('Unknown memory kind.');
     if (typeof input.title !== 'string' || !input.title.trim() || typeof input.content !== 'string' || !input.content.trim()) throw new Error('Memory needs a title and content.');
     const content = redactSecrets(input.content.trim()).slice(0, 6000);
     const entry: MemoryEntry = {
@@ -516,9 +449,9 @@ function setupIpc(): void {
     if (patch.title !== undefined) clean.title = redactSecrets(String(patch.title).trim()).slice(0, 140);
     if (patch.content !== undefined) clean.content = redactSecrets(String(patch.content).trim()).slice(0, 6000);
     if (patch.kind !== undefined) {
-      const kinds = ['decision', 'pattern', 'command', 'fix', 'limitation', 'rule', 'note'];
-      if (typeof patch.kind !== 'string' || !kinds.includes(patch.kind)) throw new Error('Unknown memory kind.');
-      clean.kind = patch.kind;
+      const kind = parseMemoryKind(patch.kind);
+      if (!kind) throw new Error('Unknown memory kind.');
+      clean.kind = kind;
     }
     store.updateMemory(id, clean);
     const row = store.listWorkspaces().flatMap((w) => store.listMemory(w.id)).find((m) => m.id === id);
@@ -540,8 +473,8 @@ function isLoopbackHttp(raw: string): boolean {
   }
 }
 
-function openPreviewWindow(rawUrl: string): void {
-  if (!isLoopbackHttp(rawUrl)) return;
+async function openPreviewWindow(rawUrl: string): Promise<boolean> {
+  if (!isLoopbackHttp(rawUrl)) return false;
   const win = new BrowserWindow({
     width: 1220, height: 820, title: 'Preview — Source Forge', backgroundColor: '#0b1220', icon: existsSync(iconPath) ? iconPath : undefined,
     webPreferences: { partition: `source-forge-preview-${Date.now()}`, nodeIntegration: false, contextIsolation: true, sandbox: true, webSecurity: true },
@@ -553,7 +486,13 @@ function openPreviewWindow(rawUrl: string): void {
   win.webContents.on('will-redirect', (event, url) => {
     if (!isLoopbackHttp(url)) event.preventDefault();
   });
-  void win.loadURL(rawUrl).catch(() => undefined);
+  try {
+    await win.loadURL(rawUrl);
+    return true;
+  } catch {
+    if (!win.isDestroyed()) win.destroy();
+    return false;
+  }
 }
 
 function createWindow(): void {
@@ -571,6 +510,18 @@ function createWindow(): void {
   });
 
   const contents = mainWindow.webContents;
+  const cleanupRendererChildren = (): void => {
+    try {
+      terminals?.closeAll();
+      runner?.stopAll();
+    } catch {
+      /* best effort cleanup after a renderer crash or reload */
+    }
+  };
+  contents.on('render-process-gone', cleanupRendererChildren);
+  contents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
+    if (isMainFrame) cleanupRendererChildren();
+  });
   contents.on('will-navigate', (event, rawUrl) => {
     let target: URL;
     try {
@@ -679,6 +630,10 @@ async function startup(): Promise<void> {
     emit({ type: 'file:changed', workspaceId, paths });
     emit({ type: 'changes:update', workspaceId });
   });
+  const rewindRecovery = recoverTurnCheckpointJournals(files);
+  if (rewindRecovery.failed.length) {
+    console.error('Source Forge could not finish some rewind journals:', rewindRecovery.failed.map((f) => `${f.journal}: ${f.error}`).join('; '));
+  }
   git = new GitService();
   agents = new AgentService({
     store, providers, bridge, git, files, getSettings: () => settings, getWorkspace: (id) => store.getWorkspace(id), emit,
@@ -695,8 +650,8 @@ async function startup(): Promise<void> {
       if (!isDirectory(target.absolute)) throw new Error('Terminal working directory is not a folder.');
       return target.absolute;
     },
-    (payload) => mainWindow?.webContents.send('terminal:data', payload),
-    (payload) => mainWindow?.webContents.send('terminal:exit', payload),
+    (payload) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('terminal:data', payload); },
+    (payload) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('terminal:exit', payload); },
   );
   setupIpc();
   createWindow();
@@ -764,8 +719,3 @@ if (!gotLock) {
 
 // Keep unused import from being flagged by strict tooling; this helper is used by tests that import the sanitizer.
 export { sanitizeSettings };
-void session;
-void isInside;
-void readTextIfExists;
-void expandHome;
-void ProviderError;

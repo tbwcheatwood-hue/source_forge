@@ -261,6 +261,18 @@ export class ToolExecutor {
     return { added, removed };
   }
 
+  /** Mark a Bridge call as approved by Source Forge so a matching Bridge elicitation is not asked twice. */
+  private async withApprovedBridgeCall<T>(ctx: ToolContext, tool: string, fn: () => Promise<T>): Promise<T> {
+    const previous = ctx.run.bridgeApproval ?? null;
+    const marker = { tool, workspaceId: ctx.workspace.id };
+    ctx.run.bridgeApproval = marker;
+    try {
+      return await fn();
+    } finally {
+      if (ctx.run.bridgeApproval === marker) ctx.run.bridgeApproval = previous;
+    }
+  }
+
   private async executeReadTool(ctx: ToolContext, name: string, args: Record<string, unknown>): Promise<ToolOutcome> {
     const { store } = this.deps;
     if (name === 'update_plan') {
@@ -380,7 +392,7 @@ export class ToolExecutor {
       }
     }
     try {
-      const result = (await bridge.callTool(ctx.workspace.id, 'ide_patch_apply', { patch_id: preview.patch_id, approve: true }, 60000, ctx.run.abort.signal)) as { patch_id?: string; applied?: { path: string; action: string; sha256?: string; bytes?: number }[]; applied_at?: string };
+      const result = (await this.withApprovedBridgeCall(ctx, 'ide_patch_apply', () => bridge.callTool(ctx.workspace.id, 'ide_patch_apply', { patch_id: preview.patch_id, approve: true }, 60000, ctx.run.abort.signal))) as { patch_id?: string; applied?: { path: string; action: string; sha256?: string; bytes?: number }[]; applied_at?: string };
       const bridgePatchId = result.patch_id ?? preview.patch_id;
       const appliedAt = result.applied_at ?? nowIso();
       const patchId = newId('patch');
@@ -476,10 +488,19 @@ export class ToolExecutor {
     if (runningTask) this.deps.emit({ type: 'task:update', taskId: ctx.task.id, task: runningTask });
     try {
       const timeoutSeconds = Math.min(240, Math.max(20, Math.floor(settings.agent.maxMinutes * 60)));
-      const result = (await bridge.callToolData(ctx.workspace.id, 'build_run', { operation, approve: true, timeout_seconds: timeoutSeconds }, (timeoutSeconds + 15) * 1000, ctx.run.abort.signal)) as {
+      // Use a known run id so the operator's hard stop can call Bridge build_cancel while this call is in flight.
+      const bridgeRunId = newId('run').replace(/[^A-Za-z0-9_.-]/g, '-').slice(0, 80);
+      const bridgeRun = { workspaceId: ctx.workspace.id, runId: bridgeRunId };
+      ctx.run.activeBridgeRun = bridgeRun;
+      let result: {
         run_id?: string; status?: string; outcome?: string; exit_code?: number | null; stdout?: string; stderr?: string; diagnostics?: unknown[];
         timed_out?: boolean; cancelled?: boolean; artifacts?: unknown[]; duration_ms?: number; plan?: { command?: string; cwd?: string };
       };
+      try {
+        result = (await this.withApprovedBridgeCall(ctx, 'build_run', () => bridge.callToolData(ctx.workspace.id, 'build_run', { operation, approve: true, timeout_seconds: timeoutSeconds, run_id: bridgeRunId }, (timeoutSeconds + 15) * 1000, ctx.run.abort.signal))) as typeof result;
+      } finally {
+        if (ctx.run.activeBridgeRun === bridgeRun) ctx.run.activeBridgeRun = null;
+      }
       const exitCode = typeof result.exit_code === 'number' ? result.exit_code : null;
       const ok = result.outcome === 'ok' && exitCode === 0;
       const stdoutFull = redactSecrets(String(result.stdout ?? ''));
@@ -505,6 +526,9 @@ export class ToolExecutor {
     } catch (err) {
       store.updateTask(ctx.task.id, { state: 'executing' });
       const message = err instanceof Error ? err.message : String(err);
+      if (ctx.run.stopReason === 'stop') {
+        return { ok: false, result: { ok: false, error: { code: 'CANCELLED', message: 'The operator stopped the task and cancelled the Bridge check.' } }, summary: 'Check cancelled by operator' };
+      }
       return { ok: false, result: { ok: false, error: { code: 'BUILD_RUN_FAILED', message: `The Bridge check call failed: ${message}` } }, summary: `Check call failed: ${message.slice(0, 100)}` };
     }
   }

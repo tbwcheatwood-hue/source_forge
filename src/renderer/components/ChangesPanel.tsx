@@ -28,6 +28,7 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
   const [gitDiff, setGitDiff] = useState<string>('');
   const [gitDiffLoading, setGitDiffLoading] = useState(false);
   const [commits, setCommits] = useState<GitCommit[]>([]);
+  const [commitsError, setCommitsError] = useState<string | null>(null);
   const [commitsLoading, setCommitsLoading] = useState(false);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [newDir, setNewDir] = useState('');
@@ -111,13 +112,15 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
     const request = commitsGate.begin();
     if (!workspace || !gitStatus?.available) {
       setCommits([]);
+      setCommitsError(null);
       setCommitsLoading(false);
       return;
     }
     setCommitsLoading(true);
+    setCommitsError(null);
     api.workspace.gitLog(workspace.id)
-      .then((list) => { if (commitsGate.isCurrent(request)) setCommits(list); })
-      .catch(() => { if (commitsGate.isCurrent(request)) setCommits([]); })
+      .then((list) => { if (commitsGate.isCurrent(request)) { setCommits(list); setCommitsError(null); } })
+      .catch((err) => { if (commitsGate.isCurrent(request)) { setCommits([]); setCommitsError(cleanError(err)); } })
       .finally(() => { if (commitsGate.isCurrent(request)) setCommitsLoading(false); });
   };
 
@@ -262,7 +265,10 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
             <>
               <div className="section-label git-label"><History size={12} /> Recent commits</div>
               {commitsLoading && <div className="changes-list-note"><LoaderCircle size={12} className="spin" /> Loading history…</div>}
-              {!commitsLoading && commits.length === 0 && <div className="changes-list-note">No commits yet.</div>}
+              {!commitsLoading && commitsError && (
+                <div className="changes-list-note"><AlertTriangle size={12} /> Git history could not load: {commitsError} <button type="button" className="text-btn" onClick={loadCommits}>Retry</button></div>
+              )}
+              {!commitsLoading && !commitsError && commits.length === 0 && <div className="changes-list-note">No commits yet.</div>}
               {commits.slice(0, 8).map((c) => (
                 <div key={c.hash} className="commit-row" title={`${c.hash}\n${c.author}\n${c.date}`}>
                   <GitCommitHorizontal size={13} />

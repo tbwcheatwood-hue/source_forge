@@ -1,5 +1,6 @@
 import { describe, test as it } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -118,6 +119,38 @@ describe('ProcessRunner URL wiring and process-tree reaping', { concurrency: 1 }
     assert.strictEqual(isAlive(grandchildPid), false, 'grandchild process is reaped by the process-group kill');
   });
 
+  it('kills a grandchild that ignores SIGTERM after the launcher exits', async (t) => {
+    const dir = tempDir(t);
+    const pidFile = join(dir, 'stubborn.pid');
+    const script = join(dir, 'stubborn-tree.cjs');
+    writeFileSync(script, `
+      const { spawn } = require('child_process');
+      const fs = require('fs');
+      const child = spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], { stdio: 'ignore' });
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+      process.on('SIGTERM', () => process.exit(0));
+      process.stdout.write('ready on http://127.0.0.1:4568/\\n');
+      setInterval(() => {}, 1000);
+    `);
+    const ws = makeWorkspace(dir, 'ws_stubborn');
+    const sessions: PreviewSession[] = [];
+    const runner = new ProcessRunner((session) => sessions.push({ ...session }));
+    t.after(() => runner.forceKillAll());
+    const commands: PreviewCommand[] = [{
+      label: 'stubborn tree', command: process.execPath, args: [script], kind: 'native', detectedFrom: 'test fixture',
+    }];
+    const started = await runner.start(ws, commands, 0);
+    assert.ok(started.pid && started.pid > 0);
+    await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim().length > 0);
+    const grandchildPid = Number(readFileSync(pidFile, 'utf8').trim());
+    assert.strictEqual(isAlive(grandchildPid), true);
+    await runner.stop(ws.id);
+    // The launcher exits immediately on SIGTERM; the stubborn grandchild must still be SIGKILLed by group.
+    await waitFor(() => !isAlive(grandchildPid), 5000);
+    assert.strictEqual(isAlive(started.pid!), false);
+    assert.strictEqual(isAlive(grandchildPid), false, 'grandchild ignoring SIGTERM is still reaped');
+  });
+
   it('decodes split multi-byte UTF-8 output without replacement characters', async (t) => {
     const dir = tempDir(t);
     const script = join(dir, 'utf8.cjs');
@@ -148,6 +181,38 @@ describe('ProcessRunner URL wiring and process-tree reaping', { concurrency: 1 }
 });
 
 describe('TerminalManager shutdown', { concurrency: 1 }, () => {
+  it('kills the shell and foreground job when the parent stdin pipe closes (crash/exit)', async (t) => {
+    const dir = tempDir(t);
+    const helper = join(process.cwd(), 'resources', 'pty_bridge.py');
+    if (!existsSync(helper)) return;
+    const pidFile = join(dir, 'job.pid');
+    const child = spawn('/usr/bin/python3', [helper, dir], {
+      cwd: dir, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+      env: { ...process.env, SHELL: '/bin/bash', SF_ROWS: '28', SF_COLS: '110', TERM: 'xterm-256color' },
+    });
+    t.after(() => { try { child.kill('SIGKILL'); } catch { /* already gone */ } });
+    child.stdin.write(`trap '' HUP; sleep 300 & echo $! > ${JSON.stringify(pidFile)}\nwait\n`);
+    await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim().length > 0, 5000);
+    const jobPid = Number(readFileSync(pidFile, 'utf8').trim());
+    assert.ok(jobPid > 0);
+    assert.strictEqual(isAlive(jobPid), true);
+    child.stdin.end();
+    await waitFor(() => child.exitCode !== null || child.signalCode !== null, 5000);
+    await waitFor(() => !isAlive(jobPid), 5000);
+    assert.strictEqual(isAlive(jobPid), false, 'stdin EOF must terminate the PTY job tree');
+  });
+
+  it('marks a terminal dead and drops its record when the helper cannot start', async (t) => {
+    const dir = tempDir(t);
+    const exits: { sessionId: string; exitCode: number | null }[] = [];
+    const manager = new TerminalManager(join(dir, 'missing-helper.py'), () => dir, () => undefined, (e) => exits.push(e));
+    t.after(() => manager.closeAll());
+    const info = manager.create({ workspaceId: 'ws_missing_helper' });
+    await waitFor(() => exits.some((e) => e.sessionId === info.id), 4000);
+    assert.strictEqual(info.alive, false);
+    assert.strictEqual(manager.list().length, 0, 'dead terminal records are removed');
+  });
+
   it('forceKillAll removes every terminal record and kills helper process groups', async (t) => {
     const dir = tempDir(t);
     const helper = join(process.cwd(), 'resources', 'pty_bridge.py');

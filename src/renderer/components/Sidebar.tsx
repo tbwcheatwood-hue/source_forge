@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, Clock3, FileCode2, FilePlus2, FileText, Folder, FolderGit2, FolderOpen, FolderPlus,
-  GitBranch, GitCompareArrows, History, LoaderCircle, PanelLeftClose, Pencil, Plus, Search, Settings, Terminal as TerminalIcon, Trash2, X, XCircle, FolderKanban,
+  GitBranch, GitCompareArrows, History, LoaderCircle, Pencil, Plus, Search, Settings, Terminal as TerminalIcon, Trash2, X, XCircle, FolderKanban,
 } from 'lucide-react';
 import type { SearchResult, SymbolResult, TaskState, TreeEntry } from '../../shared/contracts';
 import { basename, cleanError, dirname, evidenceChecklist, relativeTime, truncate } from '../lib';
@@ -448,10 +448,3 @@ export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focu
   );
 }
 
-export function SidebarCollapsedHint({ onExpand }: { onExpand: () => void }) {
-  return (
-    <button type="button" className="sidebar-expand-hint" onClick={onExpand} title="Show workspace panel">
-      <PanelLeftClose size={16} />
-    </button>
-  );
-}

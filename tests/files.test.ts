@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/main/db';
-import { captureTurnCheckpoint, restoreTurnCheckpoint } from '../src/main/services/checkpoints';
+import { captureTurnCheckpoint, recoverTurnCheckpointJournals, restoreTurnCheckpoint, rewindJournalRoot } from '../src/main/services/checkpoints';
 import { nowIso, sha256 } from '../src/main/util';
 import { WorkspaceService } from '../src/main/services/files';
 import { makeWorkspace } from './helpers';
@@ -15,6 +15,12 @@ function setup(t: { after: (fn: () => void) => void }) {
   const outside = join(root, 'outside');
   mkdirSync(project, { recursive: true });
   mkdirSync(outside, { recursive: true });
+  const oldDataDir = process.env.SOURCE_FORGE_DATA_DIR;
+  process.env.SOURCE_FORGE_DATA_DIR = join(root, 'data');
+  t.after(() => {
+    if (oldDataDir === undefined) delete process.env.SOURCE_FORGE_DATA_DIR;
+    else process.env.SOURCE_FORGE_DATA_DIR = oldDataDir;
+  });
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const ws = makeWorkspace(project);
   const files = new WorkspaceService();
@@ -141,11 +147,128 @@ describe('Turn checkpoints and rewind', { concurrency: 1 }, () => {
     assert.ok(results.some((r) => r.path === 'new.txt' && r.action === 'removed'));
     assert.ok(results.some((r) => r.path === 'sub/b.txt' && r.action === 'unchanged'));
 
+    assert.deepEqual(readdirSync(rewindJournalRoot()), [], 'a finished rewind leaves no journal');
+
     // Restoring again is idempotent and reports no failures.
     const again = restoreTurnCheckpoint(store, files, ws, checkpoint);
     assert.strictEqual(readFileSync(join(project, 'a.txt'), 'utf8'), 'original-a');
     assert.ok(!existsSync(join(project, 'new.txt')));
     assert.ok(!again.some((r) => r.action === 'failed'));
+  });
+
+  it('rolls back files and removes the journal when a write fails mid-restore', (t) => {
+    const { project, ws, files } = setup(t);
+    writeFileSync(join(project, 'a.txt'), 'original-a');
+    writeFileSync(join(project, 'b.txt'), 'original-b');
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    store.putBlob(sha256('original-a'), Buffer.from('original-a'));
+    store.putBlob(sha256('original-b'), Buffer.from('original-b'));
+    store.createTurnCheckpoint({
+      id: 'tchk_rb', taskId: 't_rb', workspaceId: ws.id, turnId: 'u_rb', label: 'Before write_file', llmIndex: 0,
+      files: [
+        { path: 'a.txt', existed: true, sha256: sha256('original-a') },
+        { path: 'b.txt', existed: true, sha256: sha256('original-b') },
+      ],
+      createdAt: nowIso(),
+    });
+    const checkpoint = store.getTurnCheckpointByTurn('t_rb', 'u_rb')!;
+    writeFileSync(join(project, 'a.txt'), 'changed-a');
+    // Replace b.txt with a folder so the write after a.txt fails.
+    rmSync(join(project, 'b.txt'));
+    mkdirSync(join(project, 'b.txt'));
+    const results = restoreTurnCheckpoint(store, files, ws, checkpoint);
+    assert.ok(results.some((r) => r.action === 'failed'));
+    assert.strictEqual(readFileSync(join(project, 'a.txt'), 'utf8'), 'changed-a', 'applied restore is rolled back');
+    assert.ok(!readdirSync(rewindJournalRoot()).length, 'failed rewrite is rolled back and the journal is removed');
+  });
+
+  it('finishes a rewind journal left by a hard kill between file renames', (t) => {
+    const { project, files } = setup(t);
+    writeFileSync(join(project, 'a.txt'), 'original-a'); // already restored before the crash
+    writeFileSync(join(project, 'b.txt'), 'changed-b'); // pending rename
+    writeFileSync(join(project, 'c.txt'), 'created-during-turn'); // pending remove
+    writeFileSync(join(project, 'new.txt'), 'also-created'); // pending delete
+    const journalDir = join(rewindJournalRoot(), 'rewind_crash');
+    mkdirSync(journalDir, { recursive: true });
+    writeFileSync(join(journalDir, 'new-0'), 'original-a');
+    writeFileSync(join(journalDir, 'new-1'), 'original-b');
+    writeFileSync(join(journalDir, 'manifest.json'), JSON.stringify({
+      version: 1,
+      id: 'rewind_crash',
+      workspacePath: project,
+      entries: [
+        { path: 'a.txt', action: 'write', sha256: sha256('original-a'), newFile: 'new-0' },
+        { path: 'b.txt', action: 'write', sha256: sha256('original-b'), newFile: 'new-1' },
+        { path: 'c.txt', action: 'remove' },
+        { path: 'new.txt', action: 'delete' },
+      ],
+    }));
+
+    const first = recoverTurnCheckpointJournals(files);
+    assert.deepEqual(first.failed, []);
+    assert.strictEqual(first.recovered, 1);
+    assert.strictEqual(readFileSync(join(project, 'a.txt'), 'utf8'), 'original-a');
+    assert.strictEqual(readFileSync(join(project, 'b.txt'), 'utf8'), 'original-b');
+    assert.ok(!existsSync(join(project, 'c.txt')));
+    assert.ok(!existsSync(join(project, 'new.txt')));
+    assert.deepEqual(readdirSync(rewindJournalRoot()), []);
+    assert.ok(!readdirSync(project).some((name) => name.includes('.rewind.tmp')), 'no temp files remain');
+    assert.deepEqual(recoverTurnCheckpointJournals(files), { recovered: 0, failed: [] });
+  });
+
+  it('discards a partial journal folder that has no manifest', (t) => {
+    const { project, files } = setup(t);
+    writeFileSync(join(project, 'a.txt'), 'keep');
+    const journalDir = join(rewindJournalRoot(), 'rewind_partial');
+    mkdirSync(journalDir, { recursive: true });
+    writeFileSync(join(journalDir, 'new-0'), 'content');
+    assert.deepEqual(recoverTurnCheckpointJournals(files), { recovered: 0, failed: [] });
+    assert.strictEqual(readFileSync(join(project, 'a.txt'), 'utf8'), 'keep');
+    assert.ok(!existsSync(journalDir));
+  });
+
+  it('keeps a corrupt or escaping rewind journal without changing files', (t) => {
+    const { project, outside, files } = setup(t);
+    writeFileSync(join(outside, 'keep.txt'), 'outside');
+    const journalDir = join(rewindJournalRoot(), 'rewind_bad');
+    mkdirSync(journalDir, { recursive: true });
+    writeFileSync(join(journalDir, 'manifest.json'), JSON.stringify({
+      version: 1, id: 'rewind_bad', workspacePath: project,
+      entries: [{ path: '../outside/keep.txt', action: 'delete' }],
+    }));
+    const result = recoverTurnCheckpointJournals(files);
+    assert.strictEqual(result.recovered, 0);
+    assert.strictEqual(result.failed.length, 1);
+    assert.strictEqual(readFileSync(join(outside, 'keep.txt'), 'utf8'), 'outside');
+    assert.ok(existsSync(journalDir), 'the failed journal is kept for inspection');
+  });
+
+  it('changes no files when any checkpoint blob is missing', (t) => {
+    const { project, ws, files } = setup(t);
+    writeFileSync(join(project, 'a.txt'), 'changed-a');
+    writeFileSync(join(project, 'b.txt'), 'changed-b');
+    writeFileSync(join(project, 'new.txt'), 'created-during-turn');
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    store.transaction(() => {
+      store.createTurnCheckpoint({
+        id: 'tchk_bad', taskId: 'task_bad', workspaceId: ws.id, turnId: 'turn_bad', label: 'bad', llmIndex: 0,
+        files: [
+          { path: 'a.txt', existed: true, sha256: sha256('original-a') },
+          { path: 'b.txt', existed: true, sha256: '0'.repeat(64) },
+        ],
+        createdAt: nowIso(),
+      });
+    });
+    const checkpoint = store.getTurnCheckpointByTurn('task_bad', 'turn_bad');
+    assert.ok(checkpoint);
+    const results = restoreTurnCheckpoint(store, files, ws, checkpoint!);
+    assert.ok(results.some((r) => r.path === 'b.txt' && r.action === 'failed'));
+    // Preflight fails before any mutation: the first file stays as it was and the new file is not deleted.
+    assert.strictEqual(readFileSync(join(project, 'a.txt'), 'utf8'), 'changed-a');
+    assert.strictEqual(readFileSync(join(project, 'b.txt'), 'utf8'), 'changed-b');
+    assert.ok(existsSync(join(project, 'new.txt')), 'preflight failure must not delete other files');
   });
 
   it('captures one checkpoint per turn and skips binary files', (t) => {

@@ -1,6 +1,6 @@
 import { describe, test as it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -238,5 +238,30 @@ describe('Store maintenance', { concurrency: 1 }, () => {
     // Deleting the task removes its checkpoints and then collects their now-unreferenced blobs.
     store.deleteTask('task_maint');
     assert.strictEqual(store.getBlob('ref_blob'), null);
+  });
+
+  it('deletes raw tool output files when a task is removed', (t) => {
+    const dir = tempDir(t);
+    const store = new Store(join(dir, 'raw.db'));
+    t.after(() => store.close());
+    const ws = makeWorkspace(dir, 'ws_raw');
+    store.upsertWorkspace(ws);
+    store.createTask({
+      id: 'task_raw', workspaceId: ws.id, goal: 'raw', mode: 'build', model: 'm', provider: 'lmstudio',
+      projectRoot: dir, baseRevision: null,
+    });
+    const rawDir = join(dir, 'tool-output');
+    mkdirSync(rawDir, { recursive: true });
+    const rawFile = join(rawDir, 'rcpt_raw.log');
+    writeFileSync(rawFile, 'full log');
+    store.createReceipt({
+      id: 'rcpt_raw', taskId: 'task_raw', toolCallId: 'call_1', toolName: 'run_check', bridgeTool: null,
+      argsJson: '{}', argsHash: 'h', resultJson: null, summary: '', status: 'ok', risk: 'read', approvalId: null,
+      suspicious: false, startedAt: nowIso(), finishedAt: null, durationMs: null, exitCode: 0, stdout: null, stderr: null,
+      rawOutputPath: rawFile,
+    });
+    assert.ok(existsSync(rawFile));
+    store.deleteTask('task_raw');
+    assert.equal(existsSync(rawFile), false, 'raw output log is removed with its task');
   });
 });

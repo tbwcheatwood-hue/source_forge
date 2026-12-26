@@ -17,7 +17,8 @@
     "test": "tsx --test tests/*.test.ts",
     "test:e2e": "tsx tests/e2e-live.ts",
     "dist": "npm run build && electron-builder --linux deb",
-    "install:local": "bash scripts/install-local.sh"
+    "install:local": "bash scripts/install-local.sh",
+    "test:live": "SOURCE_FORGE_LIVE=1 tsx --test tests/live-acceptance.ts"
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "^5.2.8",
@@ -60,11 +61,19 @@
       "package.json"
     ],
     "extraResources": [
-      { "from": "resources/pty_bridge.py", "to": "pty_bridge.py" },
-      { "from": "resources/icon.png", "to": "icon.png" }
+      {
+        "from": "resources/pty_bridge.py",
+        "to": "pty_bridge.py"
+      },
+      {
+        "from": "resources/icon.png",
+        "to": "icon.png"
+      }
     ],
     "linux": {
-      "target": ["deb"],
+      "target": [
+        "deb"
+      ],
       "category": "Development",
       "icon": "resources/icon.png",
       "maintainer": "Source Forge <hello@sourceforge.local>",

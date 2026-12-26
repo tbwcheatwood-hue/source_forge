@@ -2,10 +2,10 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { delimiter, dirname, extname, join, resolve } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import type { PreviewCommand, PreviewSession, TerminalSession, Workspace } from '../../shared/contracts';
-import { isInside, killGroup, newId, nowIso, readTextIfExists, redactSecrets } from '../util';
+import { isInside, killGroup, newId, nowIso, readTextIfExists, redactSecrets, safePathEnv } from '../util';
 import type { WorkspaceService } from './files';
 
 const SAFE_ENV_KEYS = ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TZ', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY', 'NVM_DIR', 'NODE_PATH', 'CARGO_HOME', 'RUSTUP_HOME', 'GOPATH', 'GOROOT', 'JAVA_HOME', 'DOTNET_ROOT', 'VIRTUAL_ENV', 'PYENV_ROOT', 'COMSPEC', 'SYSTEMROOT', 'WINDIR', 'PATHEXT', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP'];
@@ -24,11 +24,12 @@ export function isNonLoopbackLocalBind(text: string): boolean {
 }
 
 function safeEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {
-    PATH: `${join(homedir(), '.local', 'bin')}:${join(homedir(), '.cargo', 'bin')}:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin`,
-    LANG: 'C.UTF-8',
-  };
-  for (const key of SAFE_ENV_KEYS) if (process.env[key]) env[key] = process.env[key];
+  const env: NodeJS.ProcessEnv = { LANG: 'C.UTF-8' };
+  for (const key of SAFE_ENV_KEYS) {
+    if (key === 'PATH') continue;
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  env.PATH = safePathEnv(process.platform, process.env.PATH ?? process.env.Path, homedir());
   return env;
 }
 
@@ -209,17 +210,25 @@ export class TerminalManager {
     child.stderr?.on('data', (chunk: Buffer) => {
       stderrTail = (stderrTail + stderrDecoder.write(chunk)).slice(-2000);
     });
-    child.on('error', (err) => {
-      this.emitData({ sessionId: info.id, data: `\r\n[terminal error] ${err.message}\r\n` });
-    });
-    child.on('exit', (code) => {
+    let finished = false;
+    const finish = (code: number | null, extra: string): void => {
+      if (finished) return;
+      finished = true;
       info.alive = false;
+      if (extra) this.emitData({ sessionId: info.id, data: extra });
       const outTail = stdoutDecoder.end();
       if (outTail) this.emitData({ sessionId: info.id, data: outTail });
       const errTail = stderrDecoder.end();
       if (errTail) stderrTail = (stderrTail + errTail).slice(-2000);
       if (stderrTail.trim()) this.emitData({ sessionId: info.id, data: `\r\n[terminal stderr] ${redactSecrets(stderrTail.trim())}\r\n` });
       this.emitExit({ sessionId: info.id, exitCode: code });
+      this.records.delete(info.id);
+    };
+    child.on('error', (err) => {
+      finish(null, `\r\n[terminal error] ${err.message}\r\n`);
+    });
+    child.on('exit', (code) => {
+      finish(code, '');
     });
     return info;
   }
@@ -257,7 +266,8 @@ export class TerminalManager {
     killGroup(record.child.pid, 'SIGHUP');
     setTimeout(() => {
       try {
-        if (record.child.exitCode === null) killGroup(record.child.pid, 'SIGKILL');
+        // Kill the helper group after the grace period even if the helper exited, so no descendant survives.
+        killGroup(record.child.pid, 'SIGKILL');
       } catch {
         /* already gone */
       }
@@ -278,7 +288,16 @@ export class TerminalManager {
       } catch {
         /* ignore */
       }
-      killGroup(record.child.pid, 'SIGKILL');
+      // SIGHUP asks the PTY helper to kill its shell session tree; SIGKILL follows as a fallback.
+      killGroup(record.child.pid, 'SIGHUP');
+      const pid = record.child.pid;
+      setTimeout(() => {
+        try {
+          killGroup(pid, 'SIGKILL');
+        } catch {
+          /* already gone */
+        }
+      }, 200).unref();
     }
     this.records.clear();
   }
@@ -458,7 +477,12 @@ export class ProcessRunner {
       session.stoppedAt = nowIso();
       killGroup(child.pid, 'SIGTERM');
       setTimeout(() => {
-        if (child.exitCode === null) killGroup(child.pid, 'SIGKILL');
+        // The launcher may exit while a grandchild still holds the port, so always kill the whole group.
+        try {
+          killGroup(child.pid, 'SIGKILL');
+        } catch {
+          /* already gone */
+        }
       }, 1800).unref();
       this.emit(session);
     } else {
@@ -474,7 +498,11 @@ export class ProcessRunner {
   /** Last-resort shutdown: kill every runner process group immediately. */
   forceKillAll(): void {
     for (const record of this.runners.values()) {
-      if (record.child.exitCode === null) killGroup(record.child.pid, 'SIGKILL');
+      try {
+        killGroup(record.child.pid, 'SIGKILL');
+      } catch {
+        /* already gone */
+      }
     }
   }
 }

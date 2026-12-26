@@ -9,7 +9,7 @@ import { isActiveState } from '../../../shared/state';
 import { newId, nowIso, sha256 } from '../../util';
 import { restoreTurnCheckpoint } from '../checkpoints';
 import type { BridgeElicitation } from '../mcp';
-import type { LlmMessage } from '../providers';
+import { repairChatHistory, type LlmMessage } from '../providers';
 import { ApprovalCoordinator } from './approvals';
 import { buildSystemPrompt, buildUserContent, compactLlmMessages } from './context';
 import { runAgentLoop } from './loop';
@@ -21,6 +21,12 @@ export type { AgentDeps } from './types';
 
 export class AgentService {
   private runs = new Map<string, ActiveRun>();
+  /** Task that owns each workspace run slot. Set synchronously before awaits so two runs never share one workspace. */
+  private workspaceOwners = new Map<string, string>();
+  /** Task that should receive the next Bridge elicitation for a workspace when no loop is running (for example rollback). */
+  private elicitationTask = new Map<string, string>();
+  /** Short-lived operator approvals that must be accepted by the Bridge even after the run finishes (for example build_cancel). */
+  private approvedElicitations = new Map<string, number>();
   private approvals: ApprovalCoordinator;
   private subagents: SubagentManager;
   private tools: ToolExecutor;
@@ -33,13 +39,20 @@ export class AgentService {
     this.tools = new ToolExecutor(deps, this.approvals, this.subagents);
   }
 
-  private launch(taskId: string): void {
+  private launch(taskId: string, workspaceId: string): void {
     if (this.runs.has(taskId)) return;
     const run: ActiveRun = { abort: new AbortController(), stopReason: null };
     this.runs.set(taskId, run);
+    this.workspaceOwners.set(workspaceId, taskId);
     void runAgentLoop(taskId, this.deps, this.tools, this.approvals, run).finally(() => {
       if (this.runs.get(taskId) === run) this.runs.delete(taskId);
+      if (this.workspaceOwners.get(workspaceId) === taskId) this.workspaceOwners.delete(workspaceId);
     });
+  }
+
+  private assertWorkspaceFree(workspaceId: string, taskId: string): void {
+    const owner = this.workspaceOwners.get(workspaceId);
+    if (owner && owner !== taskId) throw new Error('Another task is already running in this project. Pause or stop it before starting another task.');
   }
 
   // ---- public API -------------------------------------------------------
@@ -60,6 +73,8 @@ export class AgentService {
       if (this.runs.has(existing.id) || isActiveState(existing.state)) throw new Error('This task is still running. Pause or stop it before sending another message.');
       if (existing.state === 'outcome_unknown') throw new Error('This task was interrupted with an unknown tool outcome. Use Reconcile in the conversation before continuing.');
       if (existing.state === 'paused') throw new Error('This task is paused. Press Resume in the conversation to continue it.');
+      this.assertWorkspaceFree(workspace.id, existing.id);
+      // No awaits before launch(): launch() reserves the workspace slot synchronously.
       const attachments = input.attachments ?? [];
       const llm = store.getLlmMessages(existing.id);
       const userContent = buildUserContent(goal, attachments, settings, store.getCapabilities(settings.provider, cfg.model));
@@ -77,31 +92,38 @@ export class AgentService {
       });
       this.emitTask(existing.id);
       this.emitDetail(existing.id);
-      this.launch(existing.id);
+      this.launch(existing.id, workspace.id);
       return { task: store.getTask(existing.id)! };
     }
     const id = newId('task');
-    const baseRevision = await this.deps.git.headRevision(workspace);
-    const task = store.createTask({
-      id, workspaceId: workspace.id, goal, mode: input.mode, model: cfg.model, provider: settings.provider,
-      projectRoot: workspace.path, baseRevision, attachments: input.attachments ?? [],
-    });
-    const attachments = input.attachments ?? [];
-    const systemPrompt = await buildSystemPrompt(this.deps, {
-      task, workspace, cap: store.getCapabilities(settings.provider, cfg.model), toolsEnabled: false, bridgeError: null,
-      availableTools: [],
-    });
-    const userContent = buildUserContent(goal, attachments, settings, store.getCapabilities(settings.provider, cfg.model));
-    store.setLlmMessages(id, [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }]);
-    const userMessageId = newId('msg');
-    store.addMessage({
-      id: userMessageId, taskId: id, role: 'user', content: goal,
-      attachments: attachments.map((a) => ({ ...a, dataUrl: undefined, text: undefined })), createdAt: nowIso(),
-    });
-    store.updateTask(id, { turnId: userMessageId, turnStartIndex: 1 });
-    this.emitDetail(id);
-    this.launch(id);
-    return { task: store.getTask(id) ?? task };
+    this.assertWorkspaceFree(workspace.id, id);
+    this.workspaceOwners.set(workspace.id, id);
+    try {
+      const baseRevision = await this.deps.git.headRevision(workspace);
+      const task = store.createTask({
+        id, workspaceId: workspace.id, goal, mode: input.mode, model: cfg.model, provider: settings.provider,
+        projectRoot: workspace.path, baseRevision, attachments: input.attachments ?? [],
+      });
+      const attachments = input.attachments ?? [];
+      const systemPrompt = await buildSystemPrompt(this.deps, {
+        task, workspace, cap: store.getCapabilities(settings.provider, cfg.model), toolsEnabled: false, bridgeError: null,
+        availableTools: [],
+      });
+      const userContent = buildUserContent(goal, attachments, settings, store.getCapabilities(settings.provider, cfg.model));
+      store.setLlmMessages(id, [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }]);
+      const userMessageId = newId('msg');
+      store.addMessage({
+        id: userMessageId, taskId: id, role: 'user', content: goal,
+        attachments: attachments.map((a) => ({ ...a, dataUrl: undefined, text: undefined })), createdAt: nowIso(),
+      });
+      store.updateTask(id, { turnId: userMessageId, turnStartIndex: 1 });
+      this.emitDetail(id);
+      this.launch(id, workspace.id);
+      return { task: store.getTask(id) ?? task };
+    } catch (err) {
+      if (this.workspaceOwners.get(workspace.id) === id) this.workspaceOwners.delete(workspace.id);
+      throw err;
+    }
   }
 
   pause(taskId: string): void {
@@ -112,12 +134,32 @@ export class AgentService {
     this.approvals.expireTaskApprovals(taskId);
   }
 
-  stop(taskId: string): void {
+  /** Hard stop: end the task now and cancel any in-flight Bridge build_run with build_cancel. */
+  async stop(taskId: string): Promise<void> {
     const run = this.runs.get(taskId);
     if (!run) return;
     run.stopReason = 'stop';
+    const active = run.activeBridgeRun ? { ...run.activeBridgeRun } : null;
+    const cancelMarker = active ? { tool: 'build_cancel', workspaceId: active.workspaceId } : null;
+    const cancelKey = active ? `${active.workspaceId}:build_cancel` : null;
+    if (cancelMarker) run.bridgeApproval = cancelMarker;
+    if (cancelKey) this.approvedElicitations.set(cancelKey, Date.now() + 30_000);
     run.abort.abort();
     this.approvals.expireTaskApprovals(taskId);
+    if (active) {
+      try {
+        await this.deps.bridge.callToolData(active.workspaceId, 'build_cancel', { run_id: active.runId, approve: true }, 15000);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        // The check may have finished between the click and this call; that is not an error for the operator.
+        if (!/RUN_NOT_FOUND|no active build run/i.test(message)) {
+          this.deps.emit({ type: 'toast', level: 'warning', message: `Hard stop could not cancel the Bridge build run: ${message}` });
+        }
+      } finally {
+        if (cancelMarker && run.bridgeApproval === cancelMarker) run.bridgeApproval = null;
+        if (cancelKey) this.approvedElicitations.delete(cancelKey);
+      }
+    }
   }
 
   resume(taskId: string): void {
@@ -126,9 +168,16 @@ export class AgentService {
     if (this.runs.has(taskId)) return;
     if (task.state === 'outcome_unknown') throw new Error('Reconcile the interrupted tool outcome before continuing.');
     if (!['paused', 'failed', 'cancelled', 'ready'].includes(task.state)) throw new Error(`Task cannot resume from ${task.state}.`);
-    this.deps.store.updateTask(taskId, { state: 'ready', error: null });
-    this.emitTask(taskId);
-    this.launch(taskId);
+    this.assertWorkspaceFree(task.workspaceId, taskId);
+    this.workspaceOwners.set(task.workspaceId, taskId);
+    try {
+      this.deps.store.updateTask(taskId, { state: 'ready', error: null });
+      this.emitTask(taskId);
+      this.launch(taskId, task.workspaceId);
+    } catch (err) {
+      if (this.workspaceOwners.get(task.workspaceId) === taskId) this.workspaceOwners.delete(task.workspaceId);
+      throw err;
+    }
   }
 
   reconcile(taskId: string, action: 'continue' | 'cancel'): TaskDetail {
@@ -152,6 +201,7 @@ export class AgentService {
           llm.push({ role: 'tool', tool_call_id: r.toolCallId, content: JSON.stringify({ ok: false, error: { code: 'OUTCOME_UNKNOWN', message: 'The app was interrupted while this tool was running. Its outcome is unknown. Inspect the workspace before retrying. Do not assume it succeeded or failed.' } }) });
         }
       }
+      repairChatHistory(llm as unknown as LlmMessage[]);
       store.setLlmMessages(taskId, llm);
     }
     this.emitTask(taskId);
@@ -169,11 +219,36 @@ export class AgentService {
   }
 
   async handleElicitation(workspaceId: string, request: BridgeElicitation): Promise<{ action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }> {
-    const active = Array.from(this.runs.keys()).find((taskId) => this.deps.store.getTask(taskId)?.workspaceId === workspaceId);
-    if (!active) return { action: 'decline' };
-    const task = this.deps.store.getTask(active);
+    const requestedTool = /"tool"\s*:\s*"([^"]+)"/.exec(request.message)?.[1] ?? null;
+    const now = Date.now();
+    for (const [key, until] of this.approvedElicitations) {
+      if (until <= now) this.approvedElicitations.delete(key);
+    }
+    if (requestedTool && (this.approvedElicitations.get(`${workspaceId}:${requestedTool}`) ?? 0) > now) {
+      return { action: 'accept', content: {} };
+    }
+    // A Bridge call that Source Forge already approved must not ask the operator a second time.
+    for (const [, run] of this.runs) {
+      const marker = run.bridgeApproval;
+      if (!marker || marker.workspaceId !== workspaceId) continue;
+      if (requestedTool && marker.tool !== requestedTool) continue;
+      if (marker.tool === 'build_cancel' || !run.stopReason) return { action: 'accept', content: {} };
+      // A hard stop declined anything that was not yet approved by the Bridge.
+      return { action: 'decline' };
+    }
+    // Operator-initiated calls outside a loop (for example patch rollback) bind to the known task.
+    const bound = this.elicitationTask.get(workspaceId) ?? null;
+    let taskId = bound;
+    let markWaiting = false;
+    if (!taskId) {
+      const active = Array.from(this.runs.entries()).find(([id, run]) => !run.stopReason && this.deps.store.getTask(id)?.workspaceId === workspaceId);
+      if (!active) return { action: 'decline' };
+      taskId = active[0];
+      markWaiting = true;
+    }
+    const task = this.deps.store.getTask(taskId);
     if (!task) return { action: 'decline' };
-    return this.approvals.handleElicitation(workspaceId, request, active, task.projectRoot);
+    return this.approvals.handleElicitation(workspaceId, request, taskId, task.projectRoot, { markWaiting });
   }
 
   /** Manually compact older conversation turns into a structured summary. */
@@ -359,7 +434,12 @@ export class AgentService {
     }
     try {
       if (!fresh.bridgePatchId) throw new Error('This patch has no Bridge undo record.');
-      await bridge.callTool(workspace.id, 'ide_patch_undo', { patch_id: fresh.bridgePatchId, approve: true }, 60000);
+      this.elicitationTask.set(workspace.id, patch.taskId);
+      try {
+        await bridge.callTool(workspace.id, 'ide_patch_undo', { patch_id: fresh.bridgePatchId, approve: true }, 60000);
+      } finally {
+        this.elicitationTask.delete(workspace.id);
+      }
       store.updatePatch(patchId, { status: 'undone', undoneAt: nowIso(), stale: false });
       this.deps.emit({ type: 'changes:update', workspaceId: workspace.id });
       this.deps.emit({ type: 'file:changed', workspaceId: workspace.id, paths: fresh.files.map((f) => f.path) });

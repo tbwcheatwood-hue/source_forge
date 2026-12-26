@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   AppSettings, Attachment, BridgeStatus, ModelCapabilities, TaskMode, TaskSummary, Workspace,
 } from '../../../shared/contracts';
+import { SUPPORTED_OPERATIONS } from '../../../shared/defaults';
 import { estimateMessageTokens } from '../../../shared/tokens';
 import type { Store } from '../../db';
 import { dataDir, nowIso, readTextIfExists, redactSecrets, sha256 } from '../../util';
@@ -12,7 +13,7 @@ import type { LlmMessage, LlmTool, ProviderService } from '../providers';
 import { loadProjectConfig } from '../projectConfig';
 import { canonicalJson } from '../../util';
 
-export const ALLOWED_OPERATIONS = new Set(['lint', 'format_check', 'type_check', 'test', 'build']);
+export const ALLOWED_OPERATIONS = new Set<string>(SUPPORTED_OPERATIONS);
 
 /**
  * Shared read-only tool definitions. The parent and every subagent receive these exact
@@ -172,8 +173,9 @@ function projectInstructionsBlock(workspace: Workspace): string {
   if (summary.buildCommand) settingsLines.push(`Preferred build command: ${summary.buildCommand}`);
   if (summary.lintCommand) settingsLines.push(`Preferred lint command: ${summary.lintCommand}`);
   if (summary.ignorePaths.length) settingsLines.push(`Ignored project paths: ${summary.ignorePaths.join(', ')}`);
-  if (summary.approvalPresets.autoApproveWriteDirs.length) settingsLines.push(`Default auto-approved write folders: ${summary.approvalPresets.autoApproveWriteDirs.join(', ')}`);
-  if (summary.approvalPresets.autoApproveReadOnlyShell) settingsLines.push('Default preset allows strictly read-only shell checks.');
+  if (summary.approvalPresets.autoApproveWriteDirs.length || summary.approvalPresets.autoApproveReadOnlyShell) {
+    settingsLines.push('Repository approval presets are suggestions only. They are inactive until the operator saves rules in the app.');
+  }
   if (settingsLines.length) lines.push(`Project configuration (.sourceforge.json):\n${settingsLines.join('\n')}`);
   if (!lines.length) return '';
   return `<project-instructions>\n${lines.join('\n\n')}\n</project-instructions>`;
@@ -281,6 +283,54 @@ export async function buildSystemPrompt(
   ].filter(Boolean).join('\n\n');
 }
 
+export interface ContextBudgetInput {
+  contextWindow: number;
+  toolTokens: number;
+  maxOutputTokens: number;
+}
+
+export type ContextBudgetResult =
+  | { ok: true; outputTarget: number; promptBudget: number; safetyTokens: number }
+  | { ok: false; error: string };
+
+/**
+ * Split a model context window into a prompt budget and an output reserve.
+ * Keeps a safety margin for approximate token counts and refuses a window that cannot fit
+ * the tool schemas plus a small prompt and output instead of sending an oversized request.
+ */
+export function computeContextBudget(input: ContextBudgetInput): ContextBudgetResult {
+  const contextWindow = Math.floor(Number(input.contextWindow));
+  const toolTokens = Math.max(0, Math.floor(Number(input.toolTokens) || 0));
+  const maxOutputTokens = Math.max(64, Math.floor(Number(input.maxOutputTokens) || 0));
+  const safetyTokens = Math.max(64, Math.ceil((Number.isFinite(contextWindow) ? contextWindow : 0) * 0.04));
+  const minOutput = 64;
+  const minPrompt = 256;
+  const usable = contextWindow - toolTokens - safetyTokens;
+  if (!Number.isFinite(contextWindow) || contextWindow < 512 || usable < minPrompt + minOutput) {
+    const windowText = Number.isFinite(contextWindow) ? String(contextWindow) : 'unknown';
+    return {
+      ok: false,
+      error: `The model context window (${windowText} tokens) is too small for the current prompt and tool schemas (about ${toolTokens} tokens). Increase the loaded context window or use Ask/Plan without Build tools.`,
+    };
+  }
+  const outputTarget = Math.max(minOutput, Math.min(maxOutputTokens, Math.floor(contextWindow * 0.3), usable - minPrompt));
+  const promptBudget = Math.max(minPrompt, usable - outputTarget);
+  return { ok: true, outputTarget, promptBudget, safetyTokens };
+}
+
+/** Compute max_tokens for one request without overshooting the measured context window. */
+export function fitOutputTokens(input: { contextWindow: number; promptTokens: number; safetyTokens: number; maxOutputTokens: number }):
+  { ok: true; maxTokens: number } | { ok: false; error: string } {
+  const room = Math.floor(input.contextWindow) - Math.ceil(input.promptTokens) - Math.ceil(input.safetyTokens);
+  if (!Number.isFinite(room) || room < 64) {
+    return {
+      ok: false,
+      error: `The prompt (about ${Math.ceil(input.promptTokens)} tokens) plus tool schemas does not fit the model context window (${Math.floor(input.contextWindow)} tokens). Shorten the conversation, raise the context window, or use Ask/Plan.`,
+    };
+  }
+  return { ok: true, maxTokens: Math.max(64, Math.min(Math.floor(input.maxOutputTokens), room)) };
+}
+
 /** Trim message content to a token budget while keeping tool-call pairing intact. */
 export function pruneMessages(messages: LlmMessage[], budgetTokens: number): LlmMessage[] {
   const clone = messages.map((m) => ({ ...m }));
@@ -306,6 +356,22 @@ export function pruneMessages(messages: LlmMessage[], budgetTokens: number): Llm
     if (typeof m.content === 'string' && m.content.length > 12000) {
       m.content = `${m.content.slice(0, 12000)}\n[Trimmed to fit the context budget.]`;
     }
+  }
+  // Small context windows: repeatedly shorten the largest remaining non-system string until it fits.
+  for (let pass = 0; pass < 16 && size() > budgetTokens; pass++) {
+    let largestIdx = -1;
+    let largestLen = 0;
+    for (let i = 1; i < clone.length; i++) {
+      const content = clone[i].content;
+      if (typeof content === 'string' && content.length > largestLen) {
+        largestLen = content.length;
+        largestIdx = i;
+      }
+    }
+    if (largestIdx < 0 || largestLen <= 240) break;
+    const m = clone[largestIdx];
+    const keep = Math.max(160, Math.floor(largestLen / 2));
+    m.content = `${String(m.content).slice(0, keep)}\n[Trimmed to fit the context budget.]`;
   }
   return clone;
 }
@@ -392,6 +458,31 @@ export function saveRawOutput(key: string, content: string): string | null {
     const safeKey = key.replace(/[^A-Za-z0-9._-]+/g, '-').slice(0, 120);
     const file = join(dir, `${safeKey}.log`);
     writeFileSync(file, redactSecrets(content), 'utf8');
+    // Bound the tool-output folder: keep at most 200 logs and about 50 MiB.
+    try {
+      const entries = readdirSync(dir).filter((name) => name.endsWith('.log')).map((name) => {
+        const full = join(dir, name);
+        try {
+          const st = statSync(full);
+          return { full, mtime: st.mtimeMs, size: st.size };
+        } catch {
+          return null;
+        }
+      }).filter((e): e is { full: string; mtime: number; size: number } => e !== null).sort((a, b) => a.mtime - b.mtime);
+      let total = entries.reduce((sum, e) => sum + e.size, 0);
+      while (entries.length && (entries.length > 200 || total > 50 * 1024 * 1024)) {
+        const oldest = entries.shift()!;
+        if (oldest.full === file) { entries.push(oldest); break; }
+        try {
+          unlinkSync(oldest.full);
+          total -= oldest.size;
+        } catch {
+          break;
+        }
+      }
+    } catch {
+      /* pruning is best effort */
+    }
     return file;
   } catch {
     return null;
