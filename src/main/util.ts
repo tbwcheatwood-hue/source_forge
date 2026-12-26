@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -185,6 +186,27 @@ export function clamp(value: number, min: number, max: number): number {
 
 export function killGroup(pid: number | undefined | null, signal: NodeJS.Signals = 'SIGTERM'): void {
   if (!pid) return;
+  if (process.platform === 'win32') {
+    // Windows has no negative-PID process groups; terminate the whole tree explicitly.
+    try {
+      const child = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      child.on('error', () => {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          /* already gone */
+        }
+      });
+      child.unref();
+    } catch {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        /* already gone */
+      }
+    }
+    return;
+  }
   try {
     process.kill(-pid, signal);
   } catch {

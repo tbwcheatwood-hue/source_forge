@@ -1,0 +1,45 @@
+:root {
+  --bg-root: #0b111b;
+  --bg-rail: #080d17;
+  --bg-panel: #0f1725;
+  --bg-panel-2: #131d2e;
+  --bg-elev: #18243a;
+  --bg-hover: #1b2942;
+  --bg-input: #0b1320;
+  --border: #22314a;
+  --border-soft: #19253a;
+  --text: #e8eef8;
+  --text-2: #a8b6cb;
+  --muted: #7688a3;
+  --accent: #3b82f6;
+  --accent-2: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --green: #34d399;
+  --green-soft: rgba(52, 211, 153, 0.14);
+  --amber: #fbbf24;
+  --amber-soft: rgba(251, 191, 36, 0.14);
+  --red: #f87171;
+  --red-soft: rgba(248, 113, 113, 0.14);
+  --shadow: 0 6px 18px rgba(10, 18, 27, 0.55);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body, #root {
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+body {
+  font-family: 'Manrope Variable', 'Manrope', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--text);
+  background: var(--bg-root);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button { font-family: inherit; color: inherit; }
+

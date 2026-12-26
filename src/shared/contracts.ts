@@ -52,6 +52,13 @@ export interface AppSettings {
     maxToolCalls: number;
     maxOutputTokens: number;
   };
+  subagents: {
+    enabled: boolean;
+    maxConcurrent: number;
+    timeoutMs: number;
+    maxSteps?: number;
+    returnBudgetTokens?: number;
+  };
   appearance: {
     theme: ThemeMode;
   };
@@ -96,12 +103,102 @@ export interface ModelCapabilities {
   toolCallOk: boolean;
   toolRoundTripOk: boolean;
   streamingOk: boolean;
+  /** True when the complete Build tool set was sent without a server error. */
+  buildToolsetOk?: boolean;
+  /** True when a streamed tool call was parsed with valid arguments. */
+  streamedToolCallOk?: boolean;
+  /** Independent compatibility result for the optional run_subagent tool. */
+  subagentToolOk?: boolean;
+  /** Tool names that failed individually when the full catalog failed. */
+  incompatibleTools?: string[];
   supportsVision: boolean;
   /** True only after a live probe, never inferred from a model name or /models listing. */
   checked: boolean;
   verifiedAt: string | null;
   error: string | null;
   steps: { name: string; ok: boolean; detail: string; ms: number }[];
+}
+
+export interface ApprovalRules {
+  /** Auto-approve strictly allowlisted read-only shell commands (no chaining or redirection). */
+  autoApproveReadOnlyShell: boolean;
+  /** Auto-approve file edits inside these project-relative directories. */
+  autoApproveWriteDirs: string[];
+}
+
+export interface ProjectConfigSummary {
+  hasAgentsMd: boolean;
+  hasSourceforgeJson: boolean;
+  testCommand: string | null;
+  buildCommand: string | null;
+  lintCommand: string | null;
+  ignorePaths: string[];
+  approvalPresets: ApprovalRules;
+  subagents?: {
+    enabled?: boolean;
+    maxConcurrent?: number;
+    timeoutMs?: number;
+    maxSteps?: number;
+    returnBudgetTokens?: number;
+  };
+}
+
+export type SubagentRole = 'scout' | 'verifier';
+export type SubagentRunStatus = 'running' | 'completed' | 'error' | 'cancelled';
+export type SubagentResultStatus = 'ok' | 'partial' | 'error' | 'pass' | 'fail';
+
+export interface SubagentFinding {
+  path: string;
+  lines: string;
+  detail: string;
+}
+
+export interface SubagentCommandRun {
+  command: string;
+  exit_code: number | null;
+}
+
+export interface SubagentFailure {
+  path: string;
+  line: number | null;
+  error: string;
+}
+
+export interface SubagentStructuredResult {
+  role: SubagentRole;
+  status: SubagentResultStatus;
+  summary: string;
+  findings?: SubagentFinding[];
+  commands_run?: SubagentCommandRun[];
+  failures?: SubagentFailure[];
+  truncated: boolean;
+}
+
+export interface SubagentStep {
+  stepNumber: number;
+  actionSummary: string;
+  at: string;
+}
+
+export interface SubagentRun {
+  id: string;
+  conversationId: string;
+  turnId: string;
+  toolCallId: string | null;
+  role: SubagentRole;
+  task: string;
+  scope: string[];
+  status: SubagentRunStatus;
+  startedAt: string;
+  finishedAt: string | null;
+  durationMs: number | null;
+  stepCount: number;
+  maxSteps: number;
+  trace: SubagentStep[];
+  result: SubagentStructuredResult | null;
+  truncated: boolean;
+  rawTokensUsed: number;
+  error: string | null;
 }
 
 export interface Workspace {
@@ -113,6 +210,7 @@ export interface Workspace {
   gitBranch: string | null;
   createdAt: string;
   lastOpenedAt: string;
+  projectConfig?: ProjectConfigSummary | null;
 }
 
 export interface TreeEntry {
@@ -190,6 +288,8 @@ export interface TaskSummary {
   updatedAt: string;
   filesChanged: number;
   openApprovals: number;
+  turnId: string | null;
+  turnStartIndex: number | null;
 }
 
 export interface ChatMessage {
@@ -225,6 +325,7 @@ export interface ToolReceipt {
   exitCode: number | null;
   stdout: string | null;
   stderr: string | null;
+  rawOutputPath?: string | null;
 }
 
 export interface ApprovalRequest {
@@ -254,6 +355,26 @@ export interface Checkpoint {
   patchId: string | null;
   label: string;
   filesJson: string;
+  createdAt: string;
+}
+
+export interface TurnCheckpointFile {
+  path: string;
+  existed: boolean;
+  sha256: string | null;
+}
+
+export interface TurnCheckpoint {
+  id: string;
+  taskId: string;
+  workspaceId: string;
+  turnId: string;
+  label: string;
+  /** Index in the stored LLM message list where this turn's user prompt begins. */
+  llmIndex: number;
+  files: TurnCheckpointFile[];
+  /** True when the snapshot hit the file-count cap and does not describe the whole tree. */
+  truncated?: boolean;
   createdAt: string;
 }
 
@@ -291,7 +412,16 @@ export interface TaskDetail {
   approvals: ApprovalRequest[];
   patches: PatchRecord[];
   checkpoints: Checkpoint[];
+  turnCheckpoints: TurnCheckpoint[];
+  subagentRuns: SubagentRun[];
   plan: string[];
+}
+
+export interface RewindResult {
+  ok: boolean;
+  message: string;
+  files: { path: string; action: 'restored' | 'removed' | 'unchanged' | 'failed' }[];
+  detail: TaskDetail | null;
 }
 
 export interface SendTaskInput {
@@ -346,7 +476,13 @@ export interface AppEvent {
     | 'file:changed'
     | 'changes:update'
     | 'toast'
-    | 'terminal:exit';
+    | 'terminal:exit'
+    | 'health:update'
+    | 'subagent:start'
+    | 'subagent:step'
+    | 'subagent:complete'
+    | 'subagent:error'
+    | 'subagent:cancel';
   taskId?: string;
   workspaceId?: string;
   detail?: TaskDetail;
@@ -363,6 +499,25 @@ export interface AppEvent {
   message?: string;
   sessionId?: string;
   exitCode?: number | null;
+  connection?: ConnectionTest;
+  conversationId?: string;
+  turnId?: string;
+  subagentRunId?: string;
+  toolCallId?: string | null;
+  subagentRole?: SubagentRole;
+  subagentTask?: string;
+  scope?: string[];
+  startedAt?: string;
+  stepNumber?: number;
+  maxSteps?: number;
+  actionSummary?: string;
+  subagentStatus?: SubagentResultStatus;
+  subagentRunStatus?: SubagentRunStatus;
+  durationMs?: number;
+  stepCount?: number;
+  structuredResult?: SubagentStructuredResult;
+  rawTokensUsed?: number;
+  error?: string;
 }
 
 export interface PreviewSession {
@@ -483,6 +638,8 @@ export interface SourceForgeApi {
     gitDiff(workspaceId: string, path?: string): Promise<string>;
     gitLog(workspaceId: string): Promise<GitCommit[]>;
     previewCommands(workspaceId: string): Promise<PreviewCommand[]>;
+    approvalRules(workspaceId: string): Promise<ApprovalRules>;
+    updateApprovalRules(workspaceId: string, patch: Partial<ApprovalRules>): Promise<ApprovalRules>;
   };
   files: {
     read(workspaceId: string, path: string): Promise<FileContent>;
@@ -504,10 +661,13 @@ export interface SourceForgeApi {
     resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny' }): Promise<void>;
     reconcile(taskId: string, action: 'continue' | 'cancel'): Promise<TaskDetail>;
     remove(taskId: string): Promise<void>;
+    compact(taskId: string): Promise<TaskDetail>;
+    rewind(taskId: string, turnId: string): Promise<RewindResult>;
   };
   changes: {
     list(workspaceId: string): Promise<PatchRecord[]>;
     rollback(patchId: string): Promise<RollbackResult>;
+    applyHunks(input: { patchId: string; path: string; decisions: ('accept' | 'reject')[] }): Promise<PatchRecord>;
   };
   terminal: {
     create(input: { workspaceId: string; cwd?: string; title?: string }): Promise<TerminalSession>;

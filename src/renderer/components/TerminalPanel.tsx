@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import {
-  AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, CircleStop, Clipboard, Copy, Eraser, LoaderCircle, Plus, SquareTerminal, TerminalSquare, X, XCircle,
+  AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, CircleStop, Clipboard, Copy, Eraser, LoaderCircle, Plus, Send, SquareTerminal, TerminalSquare, X, XCircle,
 } from 'lucide-react';
 import type { TerminalSession, ToolReceipt } from '../../shared/contracts';
 import { cleanError, receiptOutput, truncate } from '../lib';
@@ -130,8 +130,12 @@ function RunCard({
 
 export function TerminalPanel({ ctrl, active, theme = 'dark' }: { ctrl: Controller; active: boolean; theme?: 'dark' | 'light' | 'system' }) {
   const { workspace, detail } = ctrl;
-  const { toast } = ctrl.actions;
+  const { toast, queueAgentPrompt } = ctrl.actions;
   const api = ctrl.api;
+  const [shellFailure, setShellFailure] = useState<{ id: number; title: string; exitCode: number; output: string } | null>(null);
+  const [dismissedFailureId, setDismissedFailureId] = useState<number | null>(null);
+  const buffersRef = useRef<Map<string, string>>(new Map());
+  const sessionTitlesRef = useRef<Map<string, string>>(new Map());
   const [sessions, setSessions] = useState<TerminalSession[]>([]);
   const [activeSession, setActiveSession] = useState<string | null>(null);
   const [mode, setMode] = useState<'shells' | 'runs'>('shells');
@@ -159,6 +163,7 @@ export function TerminalPanel({ ctrl, active, theme = 'dark' }: { ctrl: Controll
     setCreating(true);
     try {
       const info = await api.terminal.create({ workspaceId: workspace.id, title: `shell ${sessions.length + 1}` });
+      sessionTitlesRef.current.set(info.id, info.title);
       setSessions((prev) => [...prev, info]);
       setActiveSession(info.id);
       setMode('shells');
@@ -179,11 +184,26 @@ export function TerminalPanel({ ctrl, active, theme = 'dark' }: { ctrl: Controll
   }, [workspace?.id]);
 
   useEffect(() => {
-    const offData = api.terminal.onData(({ sessionId, data }) => termsRef.current.get(sessionId)?.write(data));
+    const offData = api.terminal.onData(({ sessionId, data }) => {
+      const prev = buffersRef.current.get(sessionId) ?? '';
+      buffersRef.current.set(sessionId, (prev + data).slice(-5000));
+      termsRef.current.get(sessionId)?.write(data);
+    });
     const offExit = api.terminal.onExit(({ sessionId, exitCode }) => {
       const term = termsRef.current.get(sessionId);
       term?.write(`\r\n\x1b[38;5;244m[process exited with code ${exitCode ?? 'unknown'}]\x1b[0m\r\n`);
       setSessions((prev) => prev.map((s) => (s.id === sessionId ? { ...s, alive: false } : s)));
+      if (typeof exitCode === 'number' && exitCode !== 0) {
+        const raw = buffersRef.current.get(sessionId) ?? '';
+        const clean = raw.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/\r/g, '').trim();
+        const output = clean.split('\n').slice(-30).join('\n').slice(-3000);
+        setShellFailure({
+          id: Date.now(),
+          title: sessionTitlesRef.current.get(sessionId) ?? 'shell',
+          exitCode,
+          output,
+        });
+      }
     });
     return () => { offData(); offExit(); };
   }, [api]);
@@ -196,6 +216,8 @@ export function TerminalPanel({ ctrl, active, theme = 'dark' }: { ctrl: Controll
     } catch (err) {
       toast('error', cleanError(err));
     }
+    buffersRef.current.delete(id);
+    sessionTitlesRef.current.delete(id);
     const remaining = sessions.filter((s) => s.id !== id);
     setSessions(remaining);
     if (activeSession === id) setActiveSession(remaining.length ? remaining[remaining.length - 1].id : null);
@@ -250,6 +272,26 @@ export function TerminalPanel({ ctrl, active, theme = 'dark' }: { ctrl: Controll
           <button type="button" className={mode === 'shells' ? 'active' : ''} onClick={() => setMode('shells')}><SquareTerminal size={14} /> Shells <span className="count-pill">{sessions.length}</span></button>
           <button type="button" className={mode === 'runs' ? 'active' : ''} onClick={() => setMode('runs')}><Clipboard size={14} /> Task output <span className="count-pill">{allRuns.length}</span></button>
         </div>
+        {shellFailure && dismissedFailureId !== shellFailure.id && (
+          <span className="send-agent-wrap">
+            <button
+              type="button"
+              className="send-agent-pill"
+              title="Queue the failing command output as a prompt in the conversation composer"
+              onClick={() => {
+                const prompt = [
+                  `A terminal command exited with code ${shellFailure.exitCode} in ${shellFailure.title}.`,
+                  shellFailure.output ? `Recent terminal output:\n${shellFailure.output}` : '',
+                  'Diagnose the failure and fix it.',
+                ].filter(Boolean).join('\n\n');
+                queueAgentPrompt(prompt, 'terminal');
+                setDismissedFailureId(shellFailure.id);
+                toast('info', 'Terminal failure sent to the conversation composer.');
+              }}
+            ><Send size={13} /> Send to agent</button>
+            <button type="button" className="pill-dismiss" onClick={() => setDismissedFailureId(shellFailure.id)} title="Dismiss"><X size={12} /></button>
+          </span>
+        )}
         {mode === 'shells' ? (
           <div className="terminal-tools">
             <button type="button" className="btn btn-small btn-secondary" onClick={() => void addSession()} disabled={creating}><Plus size={14} /> New shell</button>

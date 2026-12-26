@@ -1,9 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AppSettings, BridgeStatus, BridgeTool, Workspace } from '../../shared/contracts';
-import { dataDir, expandHome, nowIso } from '../util';
+import { dataDir, expandHome, killGroup, nowIso } from '../util';
 
 type JsonRpcId = string | number;
 
@@ -33,6 +33,9 @@ const KNOWN_WRITE_TOOLS = new Set([
 ]);
 
 const CLIENT_PROTOCOL = '2025-11-25';
+const DEFAULT_CALL_TIMEOUT_MS = 60_000;
+const MAX_CALL_TIMEOUT_MS = 600_000;
+const MAX_STDOUT_BUFFER_CHARS = 4 * 1024 * 1024;
 
 export class McpError extends Error {
   code: string;
@@ -59,12 +62,19 @@ class McpSession {
     private settings: AppSettings,
     private dataRoot: string,
     private elicitationHandler: ((request: BridgeElicitation) => Promise<{ action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }>) | null,
+    private onStatusChange?: (status: BridgeStatus) => void,
+    private onUnexpectedExit?: (reason: string) => void,
   ) {
     this.status = {
       state: 'disconnected', workspaceId: workspace.id, workspacePath: workspace.path, protocolVersion: null,
       serverName: null, serverVersion: null, transport: 'stdio', toolCount: 0, readOnly: null, codingMode: null,
       killSwitch: null, writeTools: [], readOnlyTools: [], elicitationSupported: false, sandbox: null, error: null, checkedAt: nowIso(),
     };
+  }
+
+  private setStatus(patch: Partial<BridgeStatus>): void {
+    this.status = { ...this.status, ...patch, checkedAt: nowIso() };
+    this.onStatusChange?.(this.status);
   }
 
   private resolveCommand(): string {
@@ -77,6 +87,20 @@ class McpSession {
     return homeLauncher;
   }
 
+  private writeAllowList(): string {
+    const entries = ['.'];
+    try {
+      for (const entry of readdirSync(this.workspace.path, { withFileTypes: true })) {
+        if (entry.name.startsWith('.') || entry.name.includes(',')) continue;
+        entries.push(entry.name);
+        if (entries.length >= 200) break;
+      }
+    } catch {
+      /* the workspace directory is validated before connect; keep root-only if it cannot be read */
+    }
+    return entries.join(',');
+  }
+
   private env(): NodeJS.ProcessEnv {
     const bridgeDataDir = join(this.dataRoot, 'bridge-runtime', this.workspace.id);
     mkdirSync(bridgeDataDir, { recursive: true });
@@ -86,21 +110,28 @@ class McpSession {
       BRIDGE_WORKSPACE: this.workspace.path,
       BRIDGE_READ_ONLY: this.settings.bridge.writeEnabled ? 'false' : 'true',
       // The operator selected this exact project workspace, so its root is the write scope.
-      BRIDGE_WRITE_ALLOW: '',
+      // The Bridge expects project folder names inside its workspace root; for a single opened
+      // project, allow its top-level entries plus "." so build_run at the root is permitted.
+      BRIDGE_WRITE_ALLOW: process.env.BRIDGE_WRITE_ALLOW ?? this.writeAllowList(),
       BRIDGE_ALLOWED_OPERATIONS: this.settings.bridge.allowedOperations.join(','),
       BRIDGE_DATA_DIR: bridgeDataDir,
+      // Desktop apps have no controlling TTY. Use the Bridge's MCP elicitation channel so the operator
+      // approves each write/execute call in Source Forge's own approval UI.
+      BRIDGE_OPERATOR_CHANNEL: process.env.BRIDGE_OPERATOR_CHANNEL ?? 'client',
       BRIDGE_IDE_URL: process.env.BRIDGE_IDE_URL ?? 'http://127.0.0.1:8787',
     };
     return env;
   }
 
   async start(): Promise<void> {
-    this.status = { ...this.status, state: 'connecting', error: null, checkedAt: nowIso() };
+    this.stopping = false;
+    this.stderrTail = '';
+    this.setStatus({ state: 'connecting', error: null });
     const command = this.resolveCommand();
     if (!existsSync(command)) {
       throw new McpError(`Tim's MCP Bridge launcher was not found at ${command}. Install the Bridge or set its path in Settings > Bridge.`, 'BRIDGE_NOT_FOUND');
     }
-    const child = spawn(command, [], { cwd: this.workspace.path, env: this.env(), stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(command, [], { cwd: this.workspace.path, env: this.env(), stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32', windowsHide: true });
     this.child = child;
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (chunk: string) => this.onStdout(chunk));
@@ -131,8 +162,7 @@ class McpSession {
       const readOnlyTools = Array.isArray(caps.read_only_tools) ? (caps.read_only_tools as string[]) : this.tools.filter((t) => t.readOnly).map((t) => t.name);
       const writeTools = Array.isArray(caps.write_tools) ? (caps.write_tools as string[]) : this.tools.filter((t) => !t.readOnly).map((t) => t.name);
       const sandbox = (caps.health as { sandbox?: { backend?: string } } | undefined)?.sandbox?.backend ?? null;
-      this.status = {
-        ...this.status,
+      this.setStatus({
         state: 'connected',
         protocolVersion: init.protocolVersion ?? CLIENT_PROTOCOL,
         serverName: init.serverInfo?.name ?? 'unknown',
@@ -147,8 +177,7 @@ class McpSession {
         elicitationSupported: false,
         sandbox,
         error: null,
-        checkedAt: nowIso(),
-      };
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.stop('startup failed');
@@ -171,6 +200,7 @@ class McpSession {
 
   private onStdout(chunk: string): void {
     this.buffer += chunk;
+    if (this.buffer.length > MAX_STDOUT_BUFFER_CHARS) this.buffer = this.buffer.slice(-MAX_STDOUT_BUFFER_CHARS);
     let idx: number;
     while ((idx = this.buffer.indexOf('\n')) >= 0) {
       const line = this.buffer.slice(0, idx).trim();
@@ -231,7 +261,7 @@ class McpSession {
   }
 
   private send(payload: Record<string, unknown>): void {
-    if (!this.child || this.child.killed || !this.child.stdin.writable) throw new McpError('Bridge is not connected.', 'BRIDGE_DISCONNECTED');
+    if (!this.child || this.child.exitCode !== null || !this.child.stdin.writable) throw new McpError('Bridge is not connected.', 'BRIDGE_DISCONNECTED');
     this.child.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
@@ -239,29 +269,46 @@ class McpSession {
     this.send({ jsonrpc: '2.0', method, params });
   }
 
-  request(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
-    if (!this.child || this.child.killed) return Promise.reject(new McpError('Bridge is not connected.', 'BRIDGE_DISCONNECTED'));
+  request(method: string, params: Record<string, unknown>, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
+    if (!this.child || this.child.exitCode !== null) return Promise.reject(new McpError('Bridge is not connected.', 'BRIDGE_DISCONNECTED'));
+    if (signal?.aborted) return Promise.reject(new McpError(`Bridge ${method} cancelled.`, 'BRIDGE_CANCELLED'));
     const id = this.nextId++;
+    const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_CALL_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
-      const timer = timeoutMs > 0
-        ? setTimeout(() => {
-            this.pending.delete(id);
-            reject(new McpError(`Bridge ${method} timed out after ${Math.round(timeoutMs / 1000)}s.`, 'BRIDGE_TIMEOUT'));
-          }, timeoutMs)
-        : null;
-      this.pending.set(id, { resolve, reject, timer, method });
+      let settled = false;
+      let timer: NodeJS.Timeout | null = null;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const done = (fn: (value: unknown) => void) => (value: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(value);
+      };
+      const onAbort = () => {
+        this.pending.delete(id);
+        done(reject)(new McpError(`Bridge ${method} cancelled.`, 'BRIDGE_CANCELLED'));
+      };
+      timer = setTimeout(() => {
+        this.pending.delete(id);
+        done(reject)(new McpError(`Bridge ${method} timed out after ${Math.round(effectiveTimeout / 1000)}s.`, 'BRIDGE_TIMEOUT'));
+      }, effectiveTimeout);
+      this.pending.set(id, { resolve: done(resolve), reject: done(reject), timer, method });
+      signal?.addEventListener('abort', onAbort, { once: true });
       try {
         this.send({ jsonrpc: '2.0', id, method, params });
       } catch (err) {
         this.pending.delete(id);
-        if (timer) clearTimeout(timer);
-        reject(err as Error);
+        done(reject)(err as Error);
       }
     });
   }
 
-  async callToolRaw(name: string, args: Record<string, unknown>, timeoutMs = 60000): Promise<{ data: unknown; text: string; isError: boolean }> {
-    const result = (await this.request('tools/call', { name, arguments: args }, timeoutMs)) as {
+  async callToolRaw(name: string, args: Record<string, unknown>, timeoutMs = DEFAULT_CALL_TIMEOUT_MS, signal?: AbortSignal): Promise<{ data: unknown; text: string; isError: boolean }> {
+    const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, MAX_CALL_TIMEOUT_MS) : DEFAULT_CALL_TIMEOUT_MS;
+    const result = (await this.request('tools/call', { name, arguments: args }, effectiveTimeout, signal)) as {
       content?: { type?: string; text?: string }[];
       structuredContent?: unknown;
       isError?: boolean;
@@ -275,12 +322,16 @@ class McpSession {
         data = { ok: !result.isError, raw: text };
       }
     }
+    // The installed Bridge wraps structured tool results as { result: <payload> }. Unwrap it so
+    // success/error checks see the real payload instead of a wrapper object.
+    if (data && typeof data === 'object' && !Array.isArray(data) && Object.keys(data as Record<string, unknown>).length === 1 && 'result' in (data as Record<string, unknown>)) {
+      data = (data as { result: unknown }).result;
+    }
     return { data, text, isError: Boolean(result.isError) };
   }
 
-  async callTool(name: string, args: Record<string, unknown>, timeoutMs = 60000): Promise<unknown> {
-    if (!this.tools.some((t) => t.name === name)) throw new McpError(`Tool ${name} is not available on the connected Bridge.`, 'TOOL_UNAVAILABLE');
-    const { data } = await this.callToolRaw(name, args, timeoutMs);
+  async callTool(name: string, args: Record<string, unknown>, timeoutMs = DEFAULT_CALL_TIMEOUT_MS, signal?: AbortSignal): Promise<unknown> {
+    const data = await this.callToolData(name, args, timeoutMs, signal);
     if (data && typeof data === 'object' && (data as Record<string, unknown>).ok === false) {
       const err = (data as { error?: { code?: string; message?: string } }).error;
       throw new McpError(err?.message ?? `Bridge tool ${name} failed.`, err?.code ?? 'BRIDGE_TOOL_ERROR');
@@ -288,15 +339,30 @@ class McpSession {
     return data;
   }
 
-  private onExit(reason: string): void {
-    if (this.status.state === 'disconnected' && !this.child) return;
-    this.child = null;
-    if (!this.stopping) {
-      this.status = { ...this.status, state: 'error', error: reason + (this.stderrTail.trim() ? ` ${this.stderrTail.trim().slice(-300)}` : ''), checkedAt: nowIso() };
-  }
+  /** Return the Bridge payload even when ok=false, so failing checks keep their real output. */
+  async callToolData(name: string, args: Record<string, unknown>, timeoutMs = DEFAULT_CALL_TIMEOUT_MS, signal?: AbortSignal): Promise<unknown> {
+    if (!this.tools.some((t) => t.name === name)) throw new McpError(`Tool ${name} is not available on the connected Bridge.`, 'TOOL_UNAVAILABLE');
+    const { data } = await this.callToolRaw(name, args, timeoutMs, signal);
+    return data;
   }
 
-  stop(reason?: string): void {
+  private onExit(reason: string): void {
+    if (!this.child) return; // exit/error already handled once
+    this.child = null;
+    if (this.stopping) return;
+    const detail = reason + (this.stderrTail.trim() ? ` ${this.stderrTail.trim().slice(-300)}` : '');
+    for (const [, pending] of this.pending) {
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.reject(new McpError(detail, 'BRIDGE_DISCONNECTED'));
+    }
+    this.pending.clear();
+    // A crash while starting is handled by start()/connect(); only connected sessions auto-reconnect here.
+    const wasConnecting = this.status.state === 'connecting';
+    this.setStatus({ state: 'error', error: detail });
+    if (!wasConnecting) this.onUnexpectedExit?.(detail);
+  }
+
+  stop(reason?: string, silent = false): void {
     this.stopping = true;
     for (const [, pending] of this.pending) {
       if (pending.timer) clearTimeout(pending.timer);
@@ -305,30 +371,49 @@ class McpSession {
     this.pending.clear();
     const child = this.child;
     this.child = null;
-    if (child && !child.killed) {
+    if (child && child.exitCode === null) {
       try {
         child.stdin.end();
       } catch {
         /* ignore */
       }
-      child.kill('SIGTERM');
-      setTimeout(() => {
-        if (!child.killed) child.kill('SIGKILL');
-      }, 1500).unref();
+      killGroup(child.pid, 'SIGTERM');
+      const timer = setTimeout(() => {
+        if (child.exitCode === null) killGroup(child.pid, 'SIGKILL');
+      }, 1500);
+      timer.unref();
+      child.once('exit', () => clearTimeout(timer));
     }
-    this.status = { ...this.status, state: 'disconnected', error: null, checkedAt: nowIso() };
+    if (!silent) this.setStatus({ state: 'disconnected', error: null });
   }
+}
+
+export interface BridgeManagerOptions {
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  reconnectMaxAttempts?: number;
 }
 
 export class BridgeManager {
   private sessions = new Map<string, McpSession>();
   private elicitationHandler: ((request: BridgeElicitation, workspaceId: string) => Promise<{ action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }>) | null = null;
   private statusListeners = new Set<(status: BridgeStatus) => void>();
+  private reconnectTimers = new Map<string, NodeJS.Timeout>();
+  private reconnectAttempts = new Map<string, number>();
+  private reconnectBaseMs: number;
+  private reconnectMaxMs: number;
+  private reconnectMaxAttempts: number;
 
   constructor(
     private getSettings: () => AppSettings,
     private getWorkspace: (workspaceId: string) => Workspace | null,
-  ) {}
+    options: BridgeManagerOptions = {},
+  ) {
+    const envBase = Number(process.env.SOURCE_FORGE_MCP_BACKOFF_MS);
+    this.reconnectBaseMs = options.reconnectBaseMs ?? (Number.isFinite(envBase) && envBase > 0 ? envBase : 1000);
+    this.reconnectMaxMs = options.reconnectMaxMs ?? 30_000;
+    this.reconnectMaxAttempts = options.reconnectMaxAttempts ?? 6;
+  }
 
   onStatus(listener: (status: BridgeStatus) => void): void {
     this.statusListeners.add(listener);
@@ -365,8 +450,41 @@ export class BridgeManager {
     return this.sessions.get(workspaceId)?.status.state === 'connected';
   }
 
+  reconnectAttemptCount(workspaceId: string): number {
+    return this.reconnectAttempts.get(workspaceId) ?? 0;
+  }
+
+  private clearReconnect(workspaceId: string): void {
+    const timer = this.reconnectTimers.get(workspaceId);
+    if (timer) clearTimeout(timer);
+    this.reconnectTimers.delete(workspaceId);
+  }
+
+  private scheduleReconnect(workspaceId: string): void {
+    if (!this.getWorkspace(workspaceId) || this.reconnectTimers.has(workspaceId)) return;
+    const attempt = (this.reconnectAttempts.get(workspaceId) ?? 0) + 1;
+    this.reconnectAttempts.set(workspaceId, attempt);
+    if (attempt > this.reconnectMaxAttempts) return;
+    const delay = Math.min(this.reconnectMaxMs, this.reconnectBaseMs * 2 ** (attempt - 1));
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(workspaceId);
+      if (!this.sessions.has(workspaceId)) return;
+      void this.connect(workspaceId, false);
+    }, delay);
+    timer.unref?.();
+    this.reconnectTimers.set(workspaceId, timer);
+  }
+
   async reconnect(workspaceId: string): Promise<BridgeStatus> {
-    this.disconnect(workspaceId);
+    this.clearReconnect(workspaceId);
+    this.reconnectAttempts.set(workspaceId, 0);
+    return this.connect(workspaceId, true);
+  }
+
+  private async connect(workspaceId: string, manual: boolean): Promise<BridgeStatus> {
+    this.clearReconnect(workspaceId);
+    const previous = this.sessions.get(workspaceId);
+    if (previous) previous.stop('Reconnecting.', true);
     const workspace = this.getWorkspace(workspaceId);
     if (!workspace) return this.emptyStatus(workspaceId);
     const session = new McpSession(
@@ -374,18 +492,23 @@ export class BridgeManager {
       this.getSettings(),
       dataDir(),
       this.elicitationHandler ? (request: BridgeElicitation) => this.elicitationHandler!(request, workspace.id) : null,
+      (status) => this.emit(status),
+      () => this.scheduleReconnect(workspaceId),
     );
     this.sessions.set(workspaceId, session);
-    const emit = () => this.emit(session.status);
-    emit();
+    this.emit(session.status);
     try {
       await session.start();
-      emit();
+      this.reconnectAttempts.set(workspaceId, 0);
       return session.status;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       session.status = { ...session.status, state: 'error', error: message, checkedAt: nowIso() };
-      emit();
+      this.emit(session.status);
+      if (manual) {
+        this.reconnectAttempts.set(workspaceId, 0);
+      }
+      this.scheduleReconnect(workspaceId);
       return session.status;
     }
   }
@@ -393,7 +516,7 @@ export class BridgeManager {
   async ensure(workspaceId: string): Promise<void> {
     const existing = this.sessions.get(workspaceId);
     if (existing && existing.status.state === 'connected') return;
-    const status = await this.reconnect(workspaceId);
+    const status = await this.connect(workspaceId, false);
     if (status.state !== 'connected') throw new McpError(status.error ?? 'Bridge is not connected.', 'BRIDGE_UNAVAILABLE');
   }
 
@@ -403,24 +526,40 @@ export class BridgeManager {
     return session.tools;
   }
 
-  async callTool(workspaceId: string, name: string, args: Record<string, unknown>, timeoutMs = 60000): Promise<unknown> {
+  async callTool(workspaceId: string, name: string, args: Record<string, unknown>, timeoutMs = DEFAULT_CALL_TIMEOUT_MS, signal?: AbortSignal): Promise<unknown> {
     await this.ensure(workspaceId);
     const session = this.sessions.get(workspaceId);
     if (!session) throw new McpError('Bridge is not connected.', 'BRIDGE_UNAVAILABLE');
-    return session.callTool(name, args, timeoutMs);
+    const effective = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, MAX_CALL_TIMEOUT_MS) : DEFAULT_CALL_TIMEOUT_MS;
+    return session.callTool(name, args, effective, signal);
+  }
+
+  /** Call a Bridge tool and return its structured payload even when ok=false. */
+  async callToolData(workspaceId: string, name: string, args: Record<string, unknown>, timeoutMs = DEFAULT_CALL_TIMEOUT_MS, signal?: AbortSignal): Promise<unknown> {
+    await this.ensure(workspaceId);
+    const session = this.sessions.get(workspaceId);
+    if (!session) throw new McpError('Bridge is not connected.', 'BRIDGE_UNAVAILABLE');
+    const effective = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, MAX_CALL_TIMEOUT_MS) : DEFAULT_CALL_TIMEOUT_MS;
+    return session.callToolData(name, args, effective, signal);
   }
 
   disconnect(workspaceId?: string): void {
     if (workspaceId) {
+      this.clearReconnect(workspaceId);
+      this.reconnectAttempts.delete(workspaceId);
       const session = this.sessions.get(workspaceId);
       if (session) {
-        session.stop('Workspace closed.');
         this.sessions.delete(workspaceId);
+        session.stop('Workspace closed.');
         this.emit(session.status);
       }
       return;
     }
     for (const id of Array.from(this.sessions.keys())) this.disconnect(id);
+    for (const id of Array.from(this.reconnectTimers.keys())) {
+      this.clearReconnect(id);
+      this.reconnectAttempts.delete(id);
+    }
   }
 
   async reconnectAllConnected(): Promise<void> {

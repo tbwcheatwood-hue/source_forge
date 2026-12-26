@@ -34,6 +34,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
     maxToolCalls: 36,
     maxOutputTokens: 2048,
   },
+  subagents: {
+    enabled: false,
+    maxConcurrent: 1,
+    timeoutMs: 90000,
+    maxSteps: 6,
+    returnBudgetTokens: 700,
+  },
   appearance: { theme: 'dark' },
   visionEnabled: false,
   onboardingComplete: false,

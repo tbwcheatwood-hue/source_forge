@@ -1,11 +1,13 @@
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type {
   Attachment, FileContent, GitCommit, GitStatus, ProjectTemplate, SearchResult, SymbolResult, TreeEntry, Workspace,
 } from '../../shared/contracts';
 import { cleanProjectName, gitEnv, isInside, newId, normalizeRel, nowIso, posixRel, sha256 } from '../util';
+import { loadIgnorePaths } from './projectConfig';
+import { runSearchWorker } from './search';
 
 const execFileAsync = promisify(execFile);
 
@@ -15,10 +17,15 @@ const PROTECTED_SUFFIXES = ['.pem', '.key', '.p12', '.pfx'];
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_TREE = 2000;
 
-export function isProtectedRel(rel: string): boolean {
-  const parts = normalizeRel(rel).split('/').filter(Boolean);
+export function isProtectedRel(rel: string, extraIgnored: string[] = []): boolean {
+  const normalized = normalizeRel(rel);
+  const parts = normalized.split('/').filter(Boolean);
   if (!parts.length) return false;
   if (parts.some((p) => HIDDEN_DIRS.has(p))) return true;
+  for (const ignored of extraIgnored) {
+    const dir = normalizeRel(ignored).replace(/\/+$/, '');
+    if (dir && (normalized === dir || normalized.startsWith(`${dir}/`) || parts[0] === dir)) return true;
+  }
   const name = parts[parts.length - 1].toLowerCase();
   if (PROTECTED_NAMES.has(name)) return true;
   if (name.startsWith('.env.') && !['.example', '.sample', '.template'].includes(extname(name))) return true;
@@ -53,6 +60,7 @@ export class WorkspaceService {
 
   tree(workspace: Workspace, maxDepth = 5): TreeEntry[] {
     const root = realpathSync(workspace.path);
+    const ignored = loadIgnorePaths(workspace);
     const out: TreeEntry[] = [];
     const walk = (dir: string, depth: number): void => {
       if (out.length >= MAX_TREE) return;
@@ -66,6 +74,7 @@ export class WorkspaceService {
       const files: string[] = [];
       for (const name of children) {
         if (HIDDEN_DIRS.has(name)) continue;
+        if (ignored.some((ig) => name === ig || posixRel(root, join(dir, name)) === ig)) continue;
         let st;
         try {
           st = statSync(join(dir, name));
@@ -73,7 +82,7 @@ export class WorkspaceService {
           continue;
         }
         if (st.isDirectory()) dirs.push(name);
-        else if (st.isFile() && !isProtectedRel(posixRel(root, join(dir, name)))) files.push(name);
+        else if (st.isFile() && !isProtectedRel(posixRel(root, join(dir, name)), ignored)) files.push(name);
       }
       dirs.sort((a, b) => a.localeCompare(b));
       files.sort((a, b) => a.localeCompare(b));
@@ -176,8 +185,9 @@ export class WorkspaceService {
     this.onFileChanged?.(workspace.id, [target.rel]);
   }
 
-  private walkFiles(workspace: Workspace, limit = 2500): { abs: string; rel: string }[] {
+  walkFiles(workspace: Workspace, limit = 2500, maxFileBytes = 512 * 1024): { abs: string; rel: string }[] {
     const root = realpathSync(workspace.path);
+    const ignored = loadIgnorePaths(workspace);
     const files: { abs: string; rel: string }[] = [];
     const walk = (dir: string): void => {
       if (files.length >= limit) return;
@@ -191,69 +201,38 @@ export class WorkspaceService {
         if (files.length >= limit) return;
         if (HIDDEN_DIRS.has(name)) continue;
         const abs = join(dir, name);
+        const rel = posixRel(root, abs);
+        if (ignored.some((ig) => name === ig || rel === ig)) continue;
         let st;
         try {
-          st = statSync(abs);
+          st = lstatSync(abs);
         } catch {
           continue;
         }
+        // Never follow symlinks: a link inside the workspace must not expose targets outside it.
+        if (st.isSymbolicLink()) continue;
         if (st.isDirectory()) walk(abs);
-        else if (st.isFile() && st.size <= 512 * 1024 && !isProtectedRel(posixRel(root, abs))) files.push({ abs, rel: posixRel(root, abs) });
+        else if (st.isFile() && st.size <= maxFileBytes && !isProtectedRel(rel, ignored)) files.push({ abs, rel });
       }
     };
     walk(root);
     return files;
   }
 
-  search(workspace: Workspace, query: string, limit = 80): SearchResult[] {
+  /** Text search runs in a worker thread so large projects do not block the main process. */
+  async search(workspace: Workspace, query: string, limit = 80): Promise<SearchResult[]> {
     const needle = query.trim();
     if (needle.length < 2) return [];
-    const lower = needle.toLowerCase();
-    const out: SearchResult[] = [];
-    for (const file of this.walkFiles(workspace, 1200)) {
-      if (out.length >= limit) break;
-      let buf: Buffer;
-      try {
-        buf = readFileSync(file.abs);
-      } catch {
-        continue;
-      }
-      if (buf.includes(0)) continue;
-      const lines = buf.toString('utf8').split(/\r?\n/);
-      for (let i = 0; i < lines.length && out.length < limit; i++) {
-        const col = lines[i].toLowerCase().indexOf(lower);
-        if (col >= 0) out.push({ path: file.rel, line: i + 1, column: col + 1, preview: lines[i].trim().slice(0, 180) });
-      }
-    }
-    return out;
+    return runSearchWorker<SearchResult[]>({
+      kind: 'search', root: realpathSync(workspace.path), ignored: loadIgnorePaths(workspace), query: needle, limit,
+    });
   }
 
-  symbols(workspace: Workspace, query: string, limit = 50): SymbolResult[] {
-    const pattern = /^\s*(?:export\s+)?(?:async\s+)?(?:function|class|interface|type|enum|struct|trait|impl|def|fn|pub\s+fn|pub\s+struct)\s+([A-Za-z_$][\w$]*)|^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/;
-    const lower = query.trim().toLowerCase();
-    const out: SymbolResult[] = [];
-    for (const file of this.walkFiles(workspace, 1000)) {
-      if (out.length >= limit) break;
-      const ext = extname(file.rel).toLowerCase();
-      if (!['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rs', '.go', '.c', '.h', '.cpp', '.hpp', '.java', '.cs'].includes(ext)) continue;
-      let buf: Buffer;
-      try {
-        buf = readFileSync(file.abs);
-      } catch {
-        continue;
-      }
-      if (buf.length > 256 * 1024 || buf.includes(0)) continue;
-      const lines = buf.toString('utf8').split(/\r?\n/);
-      for (let i = 0; i < lines.length && out.length < limit; i++) {
-        const m = pattern.exec(lines[i]);
-        const name = m?.[1] ?? m?.[2];
-        if (!name) continue;
-        if (lower && !name.toLowerCase().includes(lower) && !file.rel.toLowerCase().includes(lower)) continue;
-        const kind = /class|struct|interface|trait|impl/.test(m![0]) ? 'type' : /def|fn/.test(m![0]) ? 'function' : 'symbol';
-        out.push({ name, kind, path: file.rel, line: i + 1 });
-      }
-    }
-    return out;
+  /** Symbol scan runs in a worker thread so large projects do not block the main process. */
+  async symbols(workspace: Workspace, query: string, limit = 50): Promise<SymbolResult[]> {
+    return runSearchWorker<SymbolResult[]>({
+      kind: 'symbols', root: realpathSync(workspace.path), ignored: loadIgnorePaths(workspace), query: query.trim(), limit,
+    });
   }
 
   attach(workspace: Workspace, rel: string): Attachment {

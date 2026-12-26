@@ -6,6 +6,7 @@ import {
 import type { SearchResult, SymbolResult, TaskState, TreeEntry } from '../../shared/contracts';
 import { basename, cleanError, dirname, evidenceChecklist, relativeTime, truncate } from '../lib';
 import type { Controller } from '../state/useController';
+import { useDialogFocus } from './useDialogFocus';
 
 export function Rail({ ctrl, sidebarCollapsed, onToggleSidebar, onQuickSearch }: { ctrl: Controller; sidebarCollapsed: boolean; onToggleSidebar: () => void; onQuickSearch: () => void }) {
   const { tab, workspace } = ctrl;
@@ -81,6 +82,7 @@ export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focu
   const projectMenuRef = useRef<HTMLDivElement>(null);
   const api = ctrl.api;
   const toast = ctrl.actions.toast;
+  const promptDialogRef = useDialogFocus<HTMLDivElement>(() => setPrompt(null), prompt !== null);
 
   useEffect(() => {
     if (focusSignal > 0) {
@@ -321,6 +323,18 @@ export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focu
           )}
 
           <div className="side-section git-section">
+            {workspace.projectConfig && (workspace.projectConfig.hasAgentsMd || workspace.projectConfig.hasSourceforgeJson) && (
+              <div className="project-config-line" title={[
+                workspace.projectConfig.hasAgentsMd ? 'AGENTS.md is auto-loaded into the agent prompt' : '',
+                workspace.projectConfig.hasSourceforgeJson ? '.sourceforge.json supplies commands, ignored paths and approval presets' : '',
+                workspace.projectConfig.testCommand ? `Test: ${workspace.projectConfig.testCommand}` : '',
+                workspace.projectConfig.buildCommand ? `Build: ${workspace.projectConfig.buildCommand}` : '',
+              ].filter(Boolean).join(' · ')}>
+                {workspace.projectConfig.hasAgentsMd && <span className="mini-tag good">AGENTS.md</span>}
+                {workspace.projectConfig.hasSourceforgeJson && <span className="mini-tag">.sourceforge.json</span>}
+                {workspace.projectConfig.approvalPresets.autoApproveWriteDirs.length > 0 && <span className="mini-tag">auto {workspace.projectConfig.approvalPresets.autoApproveWriteDirs.join(', ')}</span>}
+              </div>
+            )}
             {gitStatus?.available ? (
               <button type="button" className="git-line" onClick={() => setTab('changes')} title="Open Changes">
                 <GitBranch size={14} />
@@ -405,7 +419,7 @@ export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focu
       )}
 
       {prompt && (
-        <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) setPrompt(null); }}>
+        <div className="modal-backdrop" ref={promptDialogRef} tabIndex={-1} onMouseDown={(e) => { if (e.target === e.currentTarget) setPrompt(null); }}>
           <div className="modal small-modal" role="dialog" aria-modal="true" aria-label={prompt.title}>
             <div className="modal-head"><h3>{prompt.title}</h3><button type="button" className="icon-btn small" onClick={() => setPrompt(null)}><X size={16} /></button></div>
             <div className="modal-body">

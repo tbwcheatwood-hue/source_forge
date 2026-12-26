@@ -43,12 +43,9 @@ describe('live LM Studio + Bridge acceptance', { concurrency: 1 }, () => {
   it('Bridge reconnect exposes tool count from the installed launcher', async () => {
     const launcher = join(process.env.HOME ?? '/root', '.local', 'bin', 'tim-mcp-bridge');
     const settings: AppSettings = {
-      provider: 'lmstudio',
-      providers: defaultSettings().providers,
+      ...defaultSettings(),
       bridge: { command: launcher, writeEnabled: true, allowedOperations: ['test', 'build'] },
       agent: { maxIterations: 3, maxMinutes: 3, maxToolCalls: 4, maxOutputTokens: 1024 },
-      appearance: { theme: 'dark' },
-      onboardingComplete: true,
     };
     const tmp = join(tmpdir(), 'source-forge-e2e-' + createHash('sha256').update(String(Date.now())).digest('hex').slice(0, 8));
     await mkdir(tmp, { recursive: true });
@@ -91,12 +88,9 @@ describe('live LM Studio + Bridge acceptance', { concurrency: 1 }, () => {
       };
       db.upsertWorkspace(workspace as any);
       const bridgeSettings: AppSettings = {
-        provider: 'lmstudio',
-        providers: defaultSettings().providers,
+        ...defaultSettings(),
         bridge: { command: '', writeEnabled: true, allowedOperations: ['test', 'build'] },
         agent: { maxIterations: 3, maxMinutes: 3, maxToolCalls: 4, maxOutputTokens: 1024 },
-        appearance: { theme: 'dark' },
-        onboardingComplete: true,
       };
       const bridge = new BridgeManager(() => bridgeSettings, (id) => (id === workspaceId ? db.getWorkspace(workspaceId) ?? null : null));
       const providers = new ProviderService(() => defaultSettings(), () => {});
@@ -171,6 +165,9 @@ describe('live LM Studio + Bridge acceptance', { concurrency: 1 }, () => {
       assert.ok(detail, 'getTaskDetail should return detail');
       assert.ok(detail.messages.length > 0, 'task should have messages');
       agents.stop(result.task.id);
+      for (let waited = 0; waited < 40 && agents.isRunning(result.task.id); waited++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
       bridge.disconnect(workspaceId);
     } finally {
       await rm(tmp, { recursive: true, force: true });
@@ -185,7 +182,11 @@ function defaultSettings(): AppSettings {
       lmstudio: { baseUrl: LM_STUDIO_BASE, apiKey: '', model: 'liquid/lfm2.5-1.2b', contextTokens: 8192, temperature: 0, supportsVision: false },
       temuborg: { baseUrl: 'http://127.0.0.1:8080/v1', apiKey: '', model: 'auto', contextTokens: 8192, temperature: 0, supportsVision: false },
     },
+    bridge: { command: '', writeEnabled: false, allowedOperations: [] },
+    agent: { maxIterations: 5, maxMinutes: 5, maxToolCalls: 10, maxOutputTokens: 4096 },
+    subagents: { enabled: true, maxConcurrent: 1, timeoutMs: 90000 },
     appearance: { theme: 'dark' },
+    visionEnabled: false,
     onboardingComplete: true,
-  } as AppSettings;
+  };
 }

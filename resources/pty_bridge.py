@@ -5,37 +5,46 @@ stdin  -> terminal keyboard input
 stdout <- terminal output
 fd 3   <- newline-delimited JSON control messages: {"type":"resize","cols":N,"rows":N}
 
-This is a real pseudo-terminal. The shell runs in its own session with the PTY as
-its controlling terminal, so Ctrl+C, job control and interactive programs work.
+On POSIX this is a real pseudo-terminal. The shell runs in its own session with
+the PTY as its controlling terminal, so Ctrl+C, job control and interactive
+programs work. When POSIX pty/termios is unavailable (Windows), it falls back to
+a piped interactive shell so the terminal panel works without crashing.
 """
 from __future__ import annotations
 
-import errno
-import fcntl
 import json
 import os
-import pty
-import select
 import signal
-import struct
+import subprocess
 import sys
-import termios
+import threading
+
+POSIX_AVAILABLE = True
+try:
+    import errno
+    import fcntl
+    import pty
+    import select
+    import struct
+    import termios
+except ImportError:  # Windows: no POSIX PTY modules
+    POSIX_AVAILABLE = False
 
 
-def set_winsize(fd: int, rows: int, cols: int) -> None:
+def _set_winsize(fd: int, rows: int, cols: int) -> None:
+    if not POSIX_AVAILABLE:
+        return
     rows = max(2, min(int(rows), 500))
     cols = max(10, min(int(cols), 1000))
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-def read_control(fd: int, master: int, buffer: bytearray) -> bool:
+def _read_control(fd: int, master: int, buffer: bytearray) -> bool:
     """Read pending resize messages. Returns False when the control pipe closes."""
     try:
         chunk = os.read(fd, 4096)
-    except BlockingIOError:
+    except (BlockingIOError, OSError):
         return True
-    except OSError:
-        return False
     if not chunk:
         return False
     buffer.extend(chunk)
@@ -48,10 +57,92 @@ def read_control(fd: int, master: int, buffer: bytearray) -> bool:
             continue
         if message.get("type") == "resize":
             try:
-                set_winsize(master, int(message.get("rows", 24)), int(message.get("cols", 80)))
+                _set_winsize(master, int(message.get("rows", 24)), int(message.get("cols", 80)))
             except (OSError, ValueError):
                 pass
     return True
+
+
+def _kill_tree(pid: int, sig: int) -> None:
+    """Terminate the shell and every process in its session/process group."""
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+    # Best-effort Linux scan: catch background jobs in the same session.
+    try:
+        sid = os.getsid(pid)
+        if sid == os.getsid(0):
+            return  # never signal our own session when the child shares it
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                if os.getsid(int(name)) == sid:
+                    os.kill(int(name), sig)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def _piped_mode(cwd: str, shell: str) -> int:
+    """Reliable piped interactive shell used when POSIX pty is unavailable."""
+    try:
+        proc = subprocess.Popen(
+            [shell], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, bufsize=0,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+    except OSError as exc:
+        sys.stderr.write(f"failed to start shell: {exc}\n")
+        return 127
+
+    def pump_in() -> None:
+        try:
+            while True:
+                chunk = os.read(0, 65536)
+                if not chunk:
+                    break
+                if proc.stdin:
+                    proc.stdin.write(chunk)
+                    proc.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+
+    def pump_out() -> None:
+        try:
+            while True:
+                chunk = proc.stdout.read(65536) if proc.stdout else b""
+                if not chunk:
+                    break
+                os.write(1, chunk)
+        except OSError:
+            pass
+
+    threading.Thread(target=pump_in, daemon=True).start()
+    threading.Thread(target=pump_out, daemon=True).start()
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        _kill_tree(proc.pid, signal.SIGINT)
+        return 130
 
 
 def main() -> int:
@@ -59,11 +150,19 @@ def main() -> int:
         sys.stderr.write("usage: pty_bridge.py <cwd>\n")
         return 2
     cwd = sys.argv[1]
-    shell = os.environ.get("SF_SHELL") or os.environ.get("SHELL") or "/bin/bash"
+    default_shell = os.environ.get("COMSPEC", "cmd.exe") if os.name == "nt" else "/bin/bash"
+    shell = os.environ.get("SF_SHELL") or os.environ.get("SHELL") or default_shell
+    if not POSIX_AVAILABLE:
+        return _piped_mode(cwd, shell)
+
     rows = int(os.environ.get("SF_ROWS", "28"))
     cols = int(os.environ.get("SF_COLS", "110"))
 
-    pid, master = pty.fork()
+    try:
+        pid, master = pty.fork()
+    except OSError as exc:
+        sys.stderr.write(f"pty.fork failed, using pipe fallback: {exc}\n")
+        return _piped_mode(cwd, shell)
     if pid == 0:
         try:
             os.chdir(cwd)
@@ -78,7 +177,7 @@ def main() -> int:
         except OSError:
             os._exit(127)
 
-    set_winsize(master, rows, cols)
+    _set_winsize(master, rows, cols)
     os.set_blocking(master, False)
     os.set_blocking(0, False)
     try:
@@ -92,10 +191,7 @@ def main() -> int:
     child_status: int | None = None
 
     def on_term(_signum, _frame):
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
+        _kill_tree(pid, signal.SIGTERM)
 
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGHUP, on_term)
@@ -151,7 +247,7 @@ def main() -> int:
                         break
 
             if control_open and 3 in ready:
-                control_open = read_control(3, master, control_buffer)
+                control_open = _read_control(3, master, control_buffer)
 
             try:
                 done, status = os.waitpid(pid, os.WNOHANG)
@@ -175,14 +271,13 @@ def main() -> int:
                 break
     finally:
         if child_status is None:
-            try:
-                os.kill(pid, signal.SIGHUP)
-            except OSError:
-                pass
+            _kill_tree(pid, signal.SIGHUP)
             try:
                 _, child_status = os.waitpid(pid, 0)
             except (ChildProcessError, OSError):
                 child_status = 0
+        # Reap any background children left in the shell session.
+        _kill_tree(pid, signal.SIGKILL)
         try:
             os.close(master)
         except OSError:

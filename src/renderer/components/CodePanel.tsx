@@ -10,6 +10,7 @@ import {
   AlertTriangle, ChevronRight, Code2, FileCode2, FileText, FolderOpen, LoaderCircle, PanelRightOpen, RefreshCw, Save, Search, X,
 } from 'lucide-react';
 import type { Controller } from '../state/useController';
+import { usePreviewSession } from '../state/liveStore';
 import { basename, languageForPath } from '../lib';
 
 (self as unknown as { MonacoEnvironment: unknown }).MonacoEnvironment = {
@@ -90,7 +91,8 @@ monaco.languages.json.jsonDefaults.setDiagnosticsOptions({ validate: true, allow
 const WebviewTag = 'webview' as unknown as React.ElementType;
 
 export function CodePanel({ ctrl, active, theme }: { ctrl: Controller; active: boolean; theme: 'dark' | 'light' | 'system' }) {
-  const { openTabs, activeFile, pendingReveal, workspace, tree, preview } = ctrl;
+  const { openTabs, activeFile, pendingReveal, workspace, tree } = ctrl;
+  const preview = usePreviewSession(workspace?.id ?? null);
   const { saveFile, closeTab, updateBuffer, openFile, reloadTab } = ctrl.actions;
   const { setActiveFile, setPendingReveal } = ctrl.setters;
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -227,7 +229,7 @@ export function CodePanel({ ctrl, active, theme }: { ctrl: Controller; active: b
                   <span><PanelRightOpen size={14} /> Live preview</span>
                   <span className="browser-url compact">{preview.url}</span>
                 </div>
-                <WebviewTag key={`${preview.id}:${preview.url}:split`} className="preview-webview" src={preview.url} partition={`source-forge-preview-split-${preview.id}`} allowpopups="false" />
+                <WebviewTag key={`${preview.id}:${preview.url}:split`} className="preview-webview" src={preview.url} partition={`source-forge-preview-split-${preview.id}`} />
               </div>
             )}
           </>

@@ -1,0 +1,75 @@
+/** ---- Terminal ---- */
+.terminal-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--text-2); gap: 10px; padding: 30px; }
+.terminal-empty h2 { color: var(--text); font-weight: 500; font-size: 15px; margin-bottom: 8px; }
+.terminal-empty p { max-width: 320px; font-size: 12.5px; }
+
+.terminal-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #0b1320;
+}
+.terminal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--bg-panel-2);
+  flex-shrink: 0;
+  gap: 10px;
+}
+.term-view-toggle { display: inline-flex; background: var(--bg-input); border: 1px solid var(--border-soft); border-radius: 8px; padding: 2px; }
+.term-view-toggle button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  background: transparent;
+  color: var(--muted);
+  border: none;
+  border-radius: 6px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.term-view-toggle button.active { background: var(--accent-soft); color: var(--accent-2); }
+.count-pill { font-size: 10px; background: var(--bg-elev); border: 1px solid var(--border-soft); border-radius: 5px; padding: 0 5px; color: var(--muted); font-family: monospace; }
+.term-tools { display: flex; align-items: center; gap: 6px; }
+.search-box.compact { width: 160px; }
+.term-tabs { display: flex; align-items: center; background: var(--bg-panel-2); border-bottom: 1px solid var(--border-soft); flex-shrink: 0; overflow-x: auto; scrollbar-width: none; }
+.term-tabs::-webkit-scrollbar { height: 0; }
+.term-tab {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  background: transparent;
+  border-right: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--bg-panel-2);
+  border-radius: 7px 7px 0 0;
+  position: relative;
+}
+.term-tabs .term-tab:first-child { border-top: 1px solid var(--bg-panel-2); }
+.term-tabs .term-tab.active .term-tab-main { background: var(--bg-panel-2); color: var(--text); }
+.term-tab-main { display: flex; align-items: center; gap: 7px; padding: 8px 12px; background: transparent; border: none; border-radius: 7px 7px 0 0; padding-top: 5px; cursor: pointer; font-size: 12px; min-width: 130px; height: 34px; }
+.term-tab-main:hover { background: var(--bg-hover); }
+.term-tab-close { border: none; background: transparent; color: var(--muted); width: 18px; height: 18px; border-radius: 4px; cursor: pointer; display: flex; align-items: center; justify-content: center; padding: 0; }
+.term-tab-close:hover { color: var(--red); background: var(--red-soft); }
+.term-tabs .term-add { display: inline-flex; align-items: center; justify-content: center; width: 100px; background: transparent; border: none; border-radius: 7px 7px 0 0; padding: 6px 10px; cursor: pointer; color: var(--muted); font-size: 11px; min-width: 100px; height: 34px; }
+.term-tabs .term-add:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+.term-tabs .term-add:disabled { opacity: .4; cursor: not-allowed; }
+.term-view { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; background: #0a121f; }
+.term-none { padding: 20px; text-align: center; color: var(--text-2); font-size: 12.5px; }
+.term-tabs { padding: 0 8px; }
+.term-view { position: relative; }
+.term-host { flex: 1; min-height: 0; }
+.term-host :global(.xterm-color) { }
+.term-foot { padding: 5px 12px; font-size: 10.5px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; border-top: 1px solid var(--border-soft); flex-shrink: 0; gap: 10px; }
+.term-foot code { color: var(--text-2); font-family: 'JetBrains Mono Variable', monospace; background: var(--bg-elev); padding: 1px 5px; border-radius: 4px; font-size: 10px; }
+.task-runs { flex: 1; min-width: 0; overflow-y: auto; padding: 10px 12px; max-width: none; }
+.term-none { padding: 18px; text-align: center; }
+.term-none p { color: var(--text-2); font-size: 12px; line-height: 1.5; }
+.run-card { margin-bottom: 8px; }
+.run-card.selected { border-color: var(--accent) !important; }
+

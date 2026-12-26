@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { delimiter, dirname, extname, join, resolve } from 'node:path';
@@ -7,7 +8,20 @@ import type { PreviewCommand, PreviewSession, TerminalSession, Workspace } from 
 import { isInside, killGroup, newId, nowIso, readTextIfExists, redactSecrets } from '../util';
 import type { WorkspaceService } from './files';
 
-const SAFE_ENV_KEYS = ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TZ', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY', 'NVM_DIR', 'NODE_PATH', 'CARGO_HOME', 'RUSTUP_HOME', 'GOPATH', 'GOROOT', 'JAVA_HOME', 'DOTNET_ROOT', 'VIRTUAL_ENV', 'PYENV_ROOT'];
+const SAFE_ENV_KEYS = ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR', 'TZ', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY', 'NVM_DIR', 'NODE_PATH', 'CARGO_HOME', 'RUSTUP_HOME', 'GOPATH', 'GOROOT', 'JAVA_HOME', 'DOTNET_ROOT', 'VIRTUAL_ENV', 'PYENV_ROOT', 'COMSPEC', 'SYSTEMROOT', 'WINDIR', 'PATHEXT', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP'];
+
+const LOCAL_URL_PATTERN = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):(\d{2,5})(?:\/[^\s"'<>]*)?/i;
+
+/** Find the first loopback URL printed by a dev server. */
+export function findLocalUrl(text: string): string | null {
+  const match = LOCAL_URL_PATTERN.exec(text);
+  if (!match) return null;
+  return match[0].replace(/[.,;:)\]]+$/, '');
+}
+
+export function isNonLoopbackLocalBind(text: string): boolean {
+  return /(?:^|[^\d.])0\.0\.0\.0:\d+/.test(text);
+}
 
 function safeEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
@@ -171,23 +185,39 @@ export class TerminalManager {
     env.SF_ROWS = '28';
     env.SF_COLS = '110';
     env.SF_PS1 = '\\[\\e[38;5;75m\\]source-forge\\[\\e[0m\\]:\\w\\$ ';
-    if (!env.SHELL) env.SHELL = '/bin/bash';
-    const child = spawn('/usr/bin/python3', [this.helperPath, cwd], { cwd, env, stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
+    const pythonBin = process.platform === 'win32' ? 'python' : '/usr/bin/python3';
+    if (!env.SHELL) env.SHELL = process.platform === 'win32' ? (process.env.COMSPEC || 'cmd.exe') : '/bin/bash';
+    const child = spawn(pythonBin, [this.helperPath, cwd], {
+      cwd, env, stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
+      // On POSIX the helper is a process-group leader, so a negative-PID kill reaches it.
+      // On Windows, killGroup uses taskkill /T to reap the whole tree.
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+    });
     const info: TerminalSession = {
       id: newId('term'), workspaceId: input.workspaceId, title: input.title ?? 'shell', cwd, pid: child.pid ?? null, createdAt: nowIso(), alive: true,
     };
     const record: TerminalRecord = { info, child };
     this.records.set(info.id, record);
-    child.stdout?.on('data', (chunk: Buffer) => this.emitData({ sessionId: info.id, data: chunk.toString('utf8') }));
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    child.stdout?.on('data', (chunk: Buffer) => {
+      const text = stdoutDecoder.write(chunk);
+      if (text) this.emitData({ sessionId: info.id, data: text });
+    });
     let stderrTail = '';
     child.stderr?.on('data', (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2000);
+      stderrTail = (stderrTail + stderrDecoder.write(chunk)).slice(-2000);
     });
     child.on('error', (err) => {
       this.emitData({ sessionId: info.id, data: `\r\n[terminal error] ${err.message}\r\n` });
     });
     child.on('exit', (code) => {
       info.alive = false;
+      const outTail = stdoutDecoder.end();
+      if (outTail) this.emitData({ sessionId: info.id, data: outTail });
+      const errTail = stderrDecoder.end();
+      if (errTail) stderrTail = (stderrTail + errTail).slice(-2000);
       if (stderrTail.trim()) this.emitData({ sessionId: info.id, data: `\r\n[terminal stderr] ${redactSecrets(stderrTail.trim())}\r\n` });
       this.emitExit({ sessionId: info.id, exitCode: code });
     });
@@ -225,11 +255,32 @@ export class TerminalManager {
       /* ignore */
     }
     killGroup(record.child.pid, 'SIGHUP');
+    setTimeout(() => {
+      try {
+        if (record.child.exitCode === null) killGroup(record.child.pid, 'SIGKILL');
+      } catch {
+        /* already gone */
+      }
+    }, 1800).unref();
     this.records.delete(sessionId);
   }
 
   closeAll(): void {
     for (const id of Array.from(this.records.keys())) void this.close(id);
+  }
+
+  /** Last-resort shutdown: kill every helper and shell group immediately. */
+  forceKillAll(): void {
+    for (const record of this.records.values()) {
+      record.info.alive = false;
+      try {
+        record.child.stdin?.end();
+      } catch {
+        /* ignore */
+      }
+      killGroup(record.child.pid, 'SIGKILL');
+    }
+    this.records.clear();
   }
 }
 
@@ -282,27 +333,36 @@ export class ProcessRunner {
     session.pid = child.pid ?? null;
     const record: RunnerRecord = { session, child, readyTimer: null, waitTimer: null, logChunks: [], emitTimer: null };
     this.runners.set(workspace.id, record);
-    const append = (chunk: Buffer) => {
-      const text = redactSecrets(chunk.toString('utf8'));
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    const appendText = (decoded: string) => {
+      const text = redactSecrets(decoded);
       record.logChunks.push(text);
       const joined = record.logChunks.join('');
       record.logChunks = [joined.slice(-60_000)];
       session.logTail = joined.slice(-30_000);
-      const match = /https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):(\d{2,5})(?:\/[^\s"'<>]*)?/i.exec(text);
-      if (match && session.status === 'starting') {
+      const detectedUrl = findLocalUrl(text);
+      if (detectedUrl && (session.status === 'starting' || (session.status === 'running' && !session.url))) {
+        const portMatch = /:(\d{2,5})(?:\/|$)/.exec(detectedUrl);
         session.kind = 'web';
-        session.url = `http://127.0.0.1:${match[1]}`;
-        session.port = Number(match[1]);
-        session.status = 'running';
-        if (record.waitTimer) clearTimeout(record.waitTimer);
+        session.url = detectedUrl;
+        session.port = portMatch ? Number(portMatch[1]) : null;
+        if (session.status === 'starting') {
+          session.status = 'running';
+          if (record.waitTimer) clearTimeout(record.waitTimer);
+        }
       }
-      if (/0\.0\.0\.0:\d+/.test(text) && command.kind === 'web') {
+      if (isNonLoopbackLocalBind(text) && command.kind === 'web') {
         session.error = 'The process reports a 0.0.0.0 listener. This preview requires a loopback-only listener.';
       }
       this.flush(record);
     };
-    child.stdout?.on('data', append);
-    child.stderr?.on('data', append);
+    const append = (decoder: StringDecoder) => (chunk: Buffer) => {
+      const text = decoder.write(chunk);
+      if (text) appendText(text);
+    };
+    child.stdout?.on('data', append(stdoutDecoder));
+    child.stderr?.on('data', append(stderrDecoder));
     child.on('error', (err) => {
       session.status = 'failed';
       session.error = `Could not start ${command.command}: ${err.message}`;
@@ -313,6 +373,10 @@ export class ProcessRunner {
     child.on('exit', (code, signal) => {
       if (record.waitTimer) clearTimeout(record.waitTimer);
       if (record.readyTimer) clearTimeout(record.readyTimer);
+      const outTail = stdoutDecoder.end();
+      if (outTail) appendText(outTail);
+      const errTail = stderrDecoder.end();
+      if (errTail) appendText(errTail);
       const wasStopped = session.status === 'stopped';
       session.exitCode = code;
       session.stoppedAt = nowIso();
@@ -405,5 +469,12 @@ export class ProcessRunner {
 
   stopAll(): void {
     for (const workspaceId of Array.from(this.runners.keys())) void this.stop(workspaceId);
+  }
+
+  /** Last-resort shutdown: kill every runner process group immediately. */
+  forceKillAll(): void {
+    for (const record of this.runners.values()) {
+      if (record.child.exitCode === null) killGroup(record.child.pid, 'SIGKILL');
+    }
   }
 }

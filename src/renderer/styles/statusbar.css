@@ -1,0 +1,20 @@
+/** ---- Status bar ---- */
+.statusbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--bg-panel-2);
+  border-top: 1px solid var(--border-soft);
+  font-size: 11px;
+  color: var(--text-2);
+  gap: 12px;
+  padding: 0 12px;
+}
+.status-group { display: inline-flex; align-items: center; gap: 8px; }
+.status-item { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); white-space: nowrap; }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 2px var(--green-soft); }
+.status-dot.warn { background: var(--amber); box-shadow: 0 0 0 2px var(--amber-soft); }
+.status-dot.off { background: var(--muted); box-shadow: 0 0 0 2px var(--border-soft); }
+.status-meta { color: var(--muted); font-size: 10.5px; }
+.status-right { display: inline-flex; gap: 8px; font-family: 'JetBrains Mono Variable', monospace; font-size: 10.5px; }
+

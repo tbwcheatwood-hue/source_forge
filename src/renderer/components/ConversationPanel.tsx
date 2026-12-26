@@ -4,9 +4,12 @@ import {
   ImagePlus, Info, ListChecks, LoaderCircle, MessageSquare, Paperclip, Pause, Play, Plus, RotateCcw, Send, ShieldAlert, ShieldCheck, ShieldX,
   Sparkles, Trash2, X, XCircle,
 } from 'lucide-react';
-import type { ApprovalRequest, Attachment, ChatMessage, TaskDetail, TaskMode, ToolReceipt } from '../../shared/contracts';
-import { capIsToolReady, cleanError, clockTime, modeLabel, relativeTime, toolTitle, truncate } from '../lib';
+import type {
+  ApprovalRequest, Attachment, ChatMessage, SubagentRole, SubagentRun, SubagentRunStatus, TaskDetail, TaskMode, ToolReceipt, TurnCheckpoint,
+} from '../../shared/contracts';
+import { capIsToolReady, cleanError, clockTime, modeLabel, relativeTime, truncate } from '../lib';
 import type { Controller } from '../state/useController';
+import { useStreamingMessage, useSubagentRuns, type LiveSubagentRun, type StreamingMessage } from '../state/liveStore';
 import { BrandMark } from './Brand';
 
 function MarkdownLite({ text }: { text: string }) {
@@ -112,6 +115,106 @@ function ReceiptCard({ receipt, approvals }: { receipt: ToolReceipt; approvals: 
               <pre className="receipt-err">{truncate(receipt.stderr, 5000)}</pre>
             </div>
           )}
+          {receipt.rawOutputPath && (
+            <div className="receipt-detail-label">Full raw output saved locally: <span className="mono">{receipt.rawOutputPath}</span></div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function formatSubagentDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return '';
+  return ms >= 10_000 ? `${(ms / 1000).toFixed(0)}s` : `${(ms / 1000).toFixed(1)}s`;
+}
+
+function SubagentCard({ receipt, run, live }: { receipt: ToolReceipt; run?: SubagentRun; live?: LiveSubagentRun }) {
+  const [open, setOpen] = useState(false);
+  let args: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(receipt.argsJson) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
+  } catch {
+    /* keep empty args */
+  }
+  const role: SubagentRole = (live?.role ?? run?.role ?? args.role) === 'verifier' ? 'verifier' : 'scout';
+  const taskText = String(live?.task ?? run?.task ?? args.task ?? '').trim() || 'Subagent task';
+  const status: SubagentRunStatus = live?.status ?? run?.status
+    ?? (receipt.status === 'running' ? 'running' : receipt.status === 'denied' ? 'cancelled' : receipt.status === 'error' ? 'error' : 'completed');
+  const result = live?.result ?? run?.result ?? null;
+  const steps = live?.steps?.length ? live.steps : run?.trace ?? [];
+  const running = status === 'running';
+  const stepNumber = live?.stepNumber ?? run?.stepCount ?? 0;
+  const maxSteps = live?.maxSteps ?? run?.maxSteps ?? 6;
+  const stepCount = live?.stepCount ?? run?.stepCount ?? steps.length;
+  const durationMs = live?.durationMs ?? run?.durationMs ?? receipt.durationMs;
+  let badge: { text: string; cls: string };
+  if (running) badge = { text: `Step ${Math.max(1, stepNumber || 1)}/${maxSteps}`, cls: 'running' };
+  else if (status === 'error' || result?.status === 'error') badge = { text: 'Error', cls: 'err' };
+  else if (status === 'cancelled') badge = { text: 'Stopped', cls: 'denied' };
+  else if (result?.status === 'partial') badge = { text: `Partial · ${stepCount} step${stepCount === 1 ? '' : 's'}`, cls: 'pending' };
+  else if (role === 'verifier' && result?.status === 'pass') badge = { text: 'Pass', cls: 'ok' };
+  else if (role === 'verifier' && result?.status === 'fail') badge = { text: 'Fail', cls: 'err' };
+  else badge = { text: `Done · ${stepCount} step${stepCount === 1 ? '' : 's'}${durationMs !== null && durationMs !== undefined ? ` · ${formatSubagentDuration(durationMs)}` : ''}`, cls: 'ok' };
+  const hasDetail = steps.length > 0 || Boolean(result) || Boolean(live?.error ?? run?.error);
+  return (
+    <div className={`receipt-card subagent-card ${running ? 'subagent-running' : ''}`}>
+      <button type="button" className="receipt-head" onClick={() => hasDetail && setOpen((v) => !v)} aria-expanded={open}>
+        <span className={`receipt-icon subagent-icon ${role === 'verifier' ? 'check' : ''}`}>{role === 'verifier' ? <FlaskConical size={16} /> : <BookOpen size={16} />}</span>
+        <span className="receipt-main">
+          <span className="receipt-title">
+            <span className={`subagent-role-pill ${role}`}>{role === 'verifier' ? 'Verifier' : 'Scout'}</span>
+            <span className="subagent-task">{truncate(taskText.replace(/\s+/g, ' '), 72)}</span>
+          </span>
+          <span className="receipt-summary">{running ? (live?.actionSummary || 'Exploring read-only…') : (result?.summary ?? run?.error ?? receipt.summary) || 'Finished'}</span>
+        </span>
+        <span className="receipt-side">
+          <span className={`receipt-status ${badge.cls}`}>{running && <LoaderCircle size={14} className="spin" />}<span>{badge.text}</span></span>
+          {hasDetail && <span className="receipt-chevron">{open ? <ChevronUp size={14} /> : <ChevronDown size={14} />}</span>}
+        </span>
+      </button>
+      {open && hasDetail && (
+        <div className="receipt-detail subagent-detail">
+          <div className="receipt-detail-label">Steps</div>
+          {steps.length > 0 ? (
+            <ol className="subagent-steps">
+              {steps.map((s) => (
+                <li key={`${s.stepNumber}-${s.at}`}><span className="subagent-step-num">{s.stepNumber}</span><span>{s.actionSummary}</span></li>
+              ))}
+            </ol>
+          ) : (
+            <div className="subagent-empty">No steps recorded yet.</div>
+          )}
+          {result && (
+            <div className="subagent-summary">
+              <div className="receipt-detail-label">Summary</div>
+              <p className="subagent-summary-text">{result.summary || '(no summary)'}</p>
+              {result.findings && result.findings.length > 0 && (
+                <ul className="subagent-list">
+                  {result.findings.map((f, i) => (
+                    <li key={i}><span className="mono">{f.path}{f.lines ? `:${f.lines}` : ''}</span> — {f.detail}</li>
+                  ))}
+                </ul>
+              )}
+              {result.commands_run && result.commands_run.length > 0 && (
+                <div className="subagent-commands">
+                  {result.commands_run.map((c, i) => (
+                    <div key={i}><span className="mono">{c.command}</span> <span className={c.exit_code === 0 ? 'ok-text' : 'err-text'}>exit {c.exit_code ?? '—'}</span></div>
+                  ))}
+                </div>
+              )}
+              {result.failures && result.failures.length > 0 && (
+                <ul className="subagent-list failures">
+                  {result.failures.map((f, i) => (
+                    <li key={i}><span className="mono">{f.path}{f.line ? `:${f.line}` : ''}</span> — {f.error}</li>
+                  ))}
+                </ul>
+              )}
+              {result.truncated && <div className="subagent-truncated">Result was trimmed or stopped early (truncated).</div>}
+            </div>
+          )}
+          {status === 'error' && (live?.error ?? run?.error) && <div className="subagent-error">{live?.error ?? run?.error}</div>}
         </div>
       )}
     </div>
@@ -122,18 +225,33 @@ type TimelineEntry =
   | { kind: 'message'; ts: number; order: number; message: ChatMessage }
   | { kind: 'receipt'; ts: number; order: number; receipt: ToolReceipt };
 
-function Timeline({ detail, running }: { detail: TaskDetail; running: boolean }) {
+function Timeline({ detail, running, streaming, turnCheckpoints, onRewind, rewinding, liveSubagents }: {
+  detail: TaskDetail;
+  running: boolean;
+  streaming: StreamingMessage | null;
+  turnCheckpoints: TurnCheckpoint[];
+  onRewind: (turnId: string) => Promise<void>;
+  rewinding: boolean;
+  liveSubagents: LiveSubagentRun[];
+}) {
+  const [confirmTurn, setConfirmTurn] = useState<string | null>(null);
   const items = useMemo<TimelineEntry[]>(() => {
     const entries: TimelineEntry[] = [];
     detail.messages.forEach((message, index) => {
       if (message.role === 'tool') return;
       entries.push({ kind: 'message', ts: new Date(message.createdAt).getTime() || 0, order: index, message });
     });
+    if (streaming && !detail.messages.some((m) => m.id === streaming.messageId)) {
+      entries.push({
+        kind: 'message', ts: Number.MAX_SAFE_INTEGER, order: 100000,
+        message: { id: streaming.messageId, taskId: detail.task.id, role: 'assistant', content: streaming.content, createdAt: new Date().toISOString() },
+      });
+    }
     detail.receipts.forEach((receipt, index) => {
       entries.push({ kind: 'receipt', ts: new Date(receipt.startedAt).getTime() || 0, order: 1000 + index, receipt });
     });
     return entries.sort((a, b) => (a.ts - b.ts) || (a.order - b.order));
-  }, [detail]);
+  }, [detail, streaming]);
   const lastAssistantId = useMemo(() => {
     for (let i = detail.messages.length - 1; i >= 0; i--) if (detail.messages[i].role === 'assistant') return detail.messages[i].id;
     return null;
@@ -142,12 +260,21 @@ function Timeline({ detail, running }: { detail: TaskDetail; running: boolean })
   return (
     <>
       {items.map((item) => {
-        if (item.kind === 'receipt') return <ReceiptCard key={`r-${item.receipt.id}`} receipt={item.receipt} approvals={detail.approvals} />;
+        if (item.kind === 'receipt') {
+          if (item.receipt.toolName === 'run_subagent') {
+            const run = (detail.subagentRuns ?? []).find((r) => r.toolCallId === item.receipt.toolCallId);
+            const live = liveSubagents.find((l) => l.toolCallId === item.receipt.toolCallId || (run && l.id === run.id));
+            return <SubagentCard key={`r-${item.receipt.id}`} receipt={item.receipt} run={run} live={live} />;
+          }
+          return <ReceiptCard key={`r-${item.receipt.id}`} receipt={item.receipt} approvals={detail.approvals} />;
+        }
         const m = item.message;
         if (m.role === 'system') {
           return <div key={`m-${m.id}`} className="runtime-note"><Info size={13} /><span>{m.content}</span></div>;
         }
         if (m.role === 'user') {
+          const checkpoint = turnCheckpoints.find((c) => c.turnId === m.id);
+          const confirming = confirmTurn === m.id;
           return (
             <div key={`m-${m.id}`} className="msg user">
               <div className="msg-body">
@@ -155,21 +282,42 @@ function Timeline({ detail, running }: { detail: TaskDetail; running: boolean })
                 {m.attachments && m.attachments.length > 0 && (
                   <div className="msg-atts">{m.attachments.map((a) => <span key={a.id} className="attach-chip static"><Paperclip size={11} />{a.name}</span>)}</div>
                 )}
-                <div className="msg-time">{clockTime(m.createdAt)}</div>
+                <div className="msg-time">
+                  {clockTime(m.createdAt)}
+                  {checkpoint && !running && (
+                    <button
+                      type="button"
+                      className={`rewind-btn ${confirming ? 'confirm' : ''}`}
+                      disabled={rewinding}
+                      title={confirming ? 'Click again to restore files and remove this turn and later messages' : 'Restore the workspace to before this turn and truncate the conversation from here'}
+                      onClick={() => {
+                        if (!confirming) {
+                          setConfirmTurn(m.id);
+                        } else {
+                          setConfirmTurn(null);
+                          void onRewind(m.id);
+                        }
+                      }}
+                    >
+                      <RotateCcw size={11} />{confirming ? 'Confirm rewind' : 'Rewind'}
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="avatar user-avatar"><span>You</span></div>
             </div>
           );
         }
-        const isStreaming = running && m.id === lastAssistantId && !m.content;
+        const isStreamingMsg = Boolean(running && streaming && m.id === streaming.messageId);
+        const showTyping = isStreamingMsg ? !m.content : running && m.id === lastAssistantId && !m.content;
         return (
           <div key={`m-${m.id}`} className="msg assistant">
             <div className="avatar sf-avatar"><BrandMark size={17} /></div>
             <div className="msg-body">
               <div className="bubble assistant-bubble">
-                {isStreaming ? <span className="typing"><span /><span /><span /></span> : <MarkdownLite text={m.content} />}
+                {showTyping ? <span className="typing"><span /><span /><span /></span> : <MarkdownLite text={m.content} />}
               </div>
-              <div className="msg-time">{clockTime(m.createdAt)}{isStreaming ? ' · generating' : ''}</div>
+              <div className="msg-time">{clockTime(m.createdAt)}{showTyping || isStreamingMsg ? ' · generating' : ''}</div>
             </div>
           </div>
         );
@@ -179,8 +327,10 @@ function Timeline({ detail, running }: { detail: TaskDetail; running: boolean })
 }
 
 export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
-  const { workspace, detail, activeTaskId, tasks, currentCap, currentProvider, currentModel, bridge, runningTask, hasPendingApproval, probeRunning, pendingApproval } = ctrl;
-  const { selectTask, newTask, sendTask, pauseTask, stopTask, resumeTask, reconcileTask, removeTask, attachActiveFile, attachImage, probeSelectedModel, retryBridge, toast } = ctrl.actions;
+  const { workspace, detail, activeTaskId, tasks, currentCap, currentProvider, currentModel, bridge, runningTask, hasPendingApproval, probeRunning, pendingApproval, queuedPrompt } = ctrl;
+  const { selectTask, newTask, sendTask, pauseTask, stopTask, resumeTask, reconcileTask, removeTask, attachActiveFile, attachImage, probeSelectedModel, retryBridge, rewindTask, clearQueuedPrompt, toast } = ctrl.actions;
+  const streaming = useStreamingMessage(detail?.task.id ?? null);
+  const liveSubagents = useSubagentRuns(detail?.task.id ?? null);
   const { setSettingsOpen, setSettingsTab, setTab } = ctrl.setters;
   const [input, setInput] = useState('');
   const [mode, setMode] = useState<TaskMode>('ask');
@@ -189,6 +339,7 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [attachBusy, setAttachBusy] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [rewinding, setRewinding] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const historyRef = useRef<HTMLDivElement>(null);
@@ -229,6 +380,24 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
   }, [activeTaskId, workspace?.id]);
 
   useEffect(() => {
+    if (!queuedPrompt) return;
+    setInput(queuedPrompt.text);
+    if (queuedPrompt.mode) {
+      userPickedMode.current = true;
+      setMode(queuedPrompt.mode);
+    }
+    clearQueuedPrompt();
+    autoScroll.current = true;
+    window.setTimeout(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(180, Math.max(44, el.scrollHeight))}px`;
+      el.focus();
+    }, 40);
+  }, [queuedPrompt, clearQueuedPrompt]);
+
+  useEffect(() => {
     if (!historyOpen) return;
     const close = (e: MouseEvent) => {
       if (historyRef.current && !historyRef.current.contains(e.target as Node)) setHistoryOpen(false);
@@ -250,6 +419,12 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
     if (el) el.scrollTop = el.scrollHeight;
   }, [detail?.messages, detail?.receipts]);
 
+  useEffect(() => {
+    if (!autoScroll.current) return;
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [streaming?.messageId, streaming?.content]);
+
   const onScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
@@ -259,6 +434,15 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
   const pickMode = (next: TaskMode) => {
     userPickedMode.current = true;
     setMode(next);
+  };
+
+  const handleRewind = async (turnId: string) => {
+    setRewinding(true);
+    try {
+      await rewindTask(turnId);
+    } finally {
+      setRewinding(false);
+    }
   };
 
   const resizeTextarea = () => {
@@ -331,6 +515,11 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
           </div>
         </div>
         <div className="agent-head-right" ref={historyRef}>
+          {ctrl.settings.subagents?.enabled && (
+            <span className="mini-tag" title="Specialist helpers are enabled in Settings > Agent">
+              {liveSubagents.some((r) => r.status === 'running') ? 'Subagent working' : 'Subagents on'}
+            </span>
+          )}
           <button type="button" className="icon-btn small" onClick={() => setHistoryOpen((v) => !v)} title="Task history" disabled={!workspace}><History size={16} /></button>
           <button type="button" className="icon-btn small" onClick={newTask} title="Start a new task" disabled={!workspace || runningTask || hasPendingApproval}><Plus size={17} /></button>
           {historyOpen && (
@@ -382,7 +571,15 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
         )}
         {workspace && detail && (
           <div className="timeline">
-            <Timeline detail={detail} running={runningTask} />
+            <Timeline
+              detail={detail}
+              running={runningTask}
+              streaming={streaming}
+              turnCheckpoints={detail.turnCheckpoints ?? []}
+              onRewind={handleRewind}
+              rewinding={rewinding}
+              liveSubagents={liveSubagents}
+            />
 
             {paused && (
               <div className="banner blue">

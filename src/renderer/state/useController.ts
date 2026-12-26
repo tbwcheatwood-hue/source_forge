@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
-  AppEvent, AppSettings, Attachment, Bootstrap, BridgeStatus, ConnectionTest, FileContent, GitStatus, MemoryEntry, ModelCapabilities,
-  ModelInfo, PatchRecord, PreviewCommand, PreviewSession, ProviderKind, RollbackResult, TaskDetail, TaskMode, TaskSummary, ToolchainInfo, TreeEntry, Workspace, SourceForgeApi,
+  AppSettings, ApprovalRules, Attachment, Bootstrap, BridgeStatus, FileContent, GitStatus, MemoryEntry, ModelCapabilities,
+  PatchRecord, PreviewCommand, ProviderKind, RewindResult, RollbackResult, TaskDetail, TaskMode, TaskSummary, ToolchainInfo, TreeEntry, Workspace, SourceForgeApi,
 } from '../../shared/contracts';
 import { DEFAULT_SETTINGS } from '../../shared/defaults';
-import { capIsToolReady, cleanError } from '../lib';
+import { estimateTokens } from '../../shared/tokens';
+import { cleanError } from '../lib';
+import { liveStore } from './liveStore';
+import { useControllerEvents } from './useControllerEvents';
+import { useProviders } from './useProviders';
 
 export type MainTab = 'preview' | 'code' | 'changes' | 'terminal';
 export type SettingsTab = 'models' | 'bridge' | 'permissions' | 'memory' | 'toolchains' | 'appearance' | 'limits' | 'about';
@@ -26,12 +30,23 @@ export interface PendingReveal {
   line: number;
   nonce: number;
 }
+export interface QueuedPrompt {
+  id: string;
+  text: string;
+  mode?: TaskMode;
+  source: string;
+}
+export interface ContextUsage {
+  usedTokens: number;
+  limitTokens: number;
+}
 
 function upsertTask(list: TaskSummary[], task: TaskSummary): TaskSummary[] {
   const next = list.filter((t) => t.id !== task.id);
   next.unshift(task);
   return next.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
 }
+
 export function useController() {
   const api = window.sourceForge ?? ({} as unknown as SourceForgeApi);
   const [ready, _setReady] = useState(false);
@@ -50,11 +65,6 @@ export function useController() {
     state: 'disconnected', workspaceId: null, workspacePath: null, protocolVersion: null, serverName: null, serverVersion: null, transport: 'stdio',
     toolCount: 0, readOnly: null, codingMode: null, killSwitch: null, writeTools: [], readOnlyTools: [], elicitationSupported: false, sandbox: null, error: null, checkedAt: '',
   });
-  const [providerStatuses, setProviderStatuses] = useState<Record<ProviderKind, ConnectionTest | null>>({ lmstudio: null, temuborg: null });
-  const [models, setModels] = useState<Record<ProviderKind, ModelInfo[]>>({ lmstudio: [], temuborg: [] });
-  const [caps, setCaps] = useState<ModelCapabilities[]>([]);
-  const [providerBusy, setProviderBusy] = useState<Record<ProviderKind, boolean>>({ lmstudio: false, temuborg: false });
-  const [probeRunning, setProbeRunning] = useState(false);
   const [toolchains, setToolchains] = useState<ToolchainInfo[]>([]);
   const [appVersion, _setAppVersion] = useState<string>('1.0.0');
   const [dataDir, setDataDir] = useState('');
@@ -63,11 +73,11 @@ export function useController() {
   const [openTabs, setOpenTabs] = useState<OpenTab[]>([]);
   const [activeFile, setActiveFile] = useState<string | null>(null);
   const [pendingReveal, setPendingReveal] = useState<PendingReveal | null>(null);
-  const [preview, setPreview] = useState<PreviewSession | null>(null);
   const [previewCommands, setPreviewCommands] = useState<PreviewCommand[]>([]);
   const [previewCommandIndex, setPreviewCommandIndex] = useState(0);
   const [rollbackNotice, setRollbackNotice] = useState<RollbackResult | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
+  const [approvalRules, setApprovalRules] = useState<ApprovalRules | null>(null);
 
   const [pendingApproval, setPendingApproval] = useState<TaskDetail['approvals'][number] | null>(null);
   const [resolvingApproval, setResolvingApproval] = useState(false);
@@ -78,6 +88,8 @@ export function useController() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('models');
   const [onboardingOpen, _setOnboardingOpen] = useState(false);
   const [newProjectOpen, _setNewProjectOpen] = useState(false);
+  const [paletteOpen, _setPaletteOpen] = useState(false);
+  const [queuedPrompt, setQueuedPrompt] = useState<QueuedPrompt | null>(null);
 
   const activeWsRef = useRef(workspace);
   const activeTaskRef = useRef(activeTaskId);
@@ -99,27 +111,11 @@ export function useController() {
 
   const dismissToast = useCallback((id: string) => setToasts((prev) => prev.filter((t) => t.id !== id)), []);
 
-  const mergeCap = useCallback((cap: ModelCapabilities) => {
-    setCaps((prev) => [cap, ...prev.filter((c) => !(c.provider === cap.provider && c.model === cap.model))]);
-  }, []);
-
-  const refreshProvider = useCallback(async (kind: ProviderKind, model?: string) => {
-    setProviderBusy((p) => ({ ...p, [kind]: true }));
-    try {
-      const [status, list] = await Promise.all([api.providers.status(kind), api.providers.listModels(kind)]);
-      setProviderStatuses((p) => ({ ...p, [kind]: status }));
-      setModels((p) => ({ ...p, [kind]: list.models }));
-      const wanted = model ?? settingsRef.current.providers[kind].model;
-      if (wanted) {
-        const cap = await api.providers.getCapabilities(kind, wanted);
-        if (cap) mergeCap(cap);
-      }
-    } catch (err) {
-      toast('error', cleanError(err));
-    } finally {
-      setProviderBusy((p) => ({ ...p, [kind]: false }));
-    }
-  }, [api, mergeCap, toast]);
+  const getSettings = useCallback(() => settingsRef.current, []);
+  const {
+    providerStatuses, setProviderStatuses, models, setModels, caps, setCaps, mergeCap, providerBusy, probeRunning, refreshProvider, probeSelectedModel,
+  } = useProviders({ api, getSettings, toast });
+  void setModels;
 
   const loadTask = useCallback(async (taskId: string) => {
     const d = await api.tasks.get(taskId);
@@ -198,23 +194,24 @@ export function useController() {
     setPendingApproval(null);
     setRollbackNotice(null);
     setChanges([]);
-    setPreview(null);
     setDetail(null);
     setActiveTaskId(null);
     activeTaskRef.current = null;
     try {
-      const [nextTree, nextGit, nextChanges, nextTasks, nextPreview, nextCommands, nextBridge, nextMemory] = await Promise.all([
+      const [nextTree, nextGit, nextChanges, nextTasks, nextPreview, nextCommands, nextBridge, nextMemory, nextRules] = await Promise.all([
         api.workspace.tree(ws.id), api.workspace.gitStatus(ws.id), api.changes.list(ws.id), api.tasks.list(ws.id),
         api.runner.status(ws.id), api.workspace.previewCommands(ws.id), api.bridge.status(ws.id), api.memory.list(ws.id),
+        api.workspace.approvalRules(ws.id),
       ]);
       setTree(nextTree);
       setGitStatus(nextGit);
       setChanges(nextChanges);
       setTasks(nextTasks);
-      setPreview(nextPreview);
+      if (nextPreview) liveStore.setPreview(ws.id, nextPreview);
       setPreviewCommands(nextCommands);
       setBridge(nextBridge);
       setMemory(nextMemory);
+      setApprovalRules(nextRules);
       if (nextTasks.length) {
         const latest = nextTasks.find((t) => t.state === 'waiting_for_approval' || t.state === 'outcome_unknown') ?? nextTasks[0];
         await loadTask(latest.id);
@@ -241,7 +238,7 @@ export function useController() {
     }
     if (!b.settings.onboardingComplete) _setOnboardingOpen(true);
     void refreshProvider(b.settings.provider, b.settings.providers[b.settings.provider].model);
-  }, [hydrateWorkspace, refreshProvider]);
+  }, [hydrateWorkspace, refreshProvider, setCaps]);
 
   useEffect(() => {
     let cancelled = false;
@@ -261,105 +258,23 @@ export function useController() {
     return () => { cancelled = true; };
   }, []);
 
-  useEffect(() => {
-    const off = api.onEvent((ev: AppEvent) => {
-      const active = activeWsRef.current;
-      switch (ev.type) {
-        case 'task:update': {
-          if (ev.task) {
-            setTasks((prev) => upsertTask(prev, ev.task!));
-            if (ev.task.id === activeTaskRef.current) {
-              setDetail((prev) => (prev && prev.task.id === ev.task!.id ? { ...prev, task: ev.task! } : prev));
-            }
-          } else if (ev.taskId) {
-            setTasks((prev) => prev.filter((t) => t.id !== ev.taskId));
-            if (ev.taskId === activeTaskRef.current) {
-              activeTaskRef.current = null;
-              setActiveTaskId(null);
-              setDetail(null);
-            }
-          }
-          break;
-        }
-        case 'task:detail': {
-          if (!ev.detail || !active || ev.detail.task.workspaceId !== active.id) break;
-          setTasks((prev) => upsertTask(prev, ev.detail!.task));
-          if (ev.detail.task.id === activeTaskRef.current || activeTaskRef.current === null) {
-            if (activeTaskRef.current === null && suppressAutoSelectRef.current && !(ev.detail.approvals ?? []).some((a) => a.status === 'pending')) break;
-            suppressAutoSelectRef.current = false;
-            activeTaskRef.current = ev.detail.task.id;
-            setActiveTaskId(ev.detail.task.id);
-            setDetail(ev.detail);
-            const open = ev.detail.approvals.find((a) => a.status === 'pending');
-            if (open) setPendingApproval(open);
-          }
-          break;
-        }
-        case 'message:delta': {
-          if (!ev.taskId || ev.taskId !== activeTaskRef.current || !ev.messageId) break;
-          setDetail((prev) => {
-            if (!prev || prev.task.id !== ev.taskId) return prev;
-            const idx = prev.messages.findIndex((m) => m.id === ev.messageId);
-            if (idx >= 0) {
-              const messages = prev.messages.slice();
-              messages[idx] = { ...messages[idx], content: messages[idx].content + (ev.delta ?? '') };
-              return { ...prev, messages };
-            }
-            return { ...prev, messages: [...prev.messages, { id: ev.messageId!, taskId: ev.taskId!, role: 'assistant', content: ev.delta ?? '', createdAt: new Date().toISOString() }] };
-          });
-          break;
-        }
-        case 'approval:new': {
-          if (!ev.approval || !active || ev.approval.workspaceId !== active.id) break;
-          setPendingApproval(ev.approval);
-          if (ev.approval.taskId !== activeTaskRef.current) {
-            activeTaskRef.current = ev.approval.taskId;
-            setActiveTaskId(ev.approval.taskId);
-            suppressAutoSelectRef.current = false;
-            void api.tasks.get(ev.approval.taskId).then((d) => setDetail(d)).catch(() => undefined);
-          }
-          break;
-        }
-        case 'approval:resolved': {
-          setPendingApproval((prev) => (prev && prev.id === ev.approvalId ? null : prev));
-          break;
-        }
-        case 'bridge:status': {
-          if (!ev.status) break;
-          if (!active || ev.status.workspaceId === active.id || ev.status.workspaceId === null) setBridge(ev.status);
-          break;
-        }
-        case 'preview:update': {
-          if (ev.session && active && ev.session.workspaceId === active.id) setPreview(ev.session);
-          break;
-        }
-        case 'file:changed': {
-          if (!active || ev.workspaceId !== active.id) break;
-          void refreshTreeAndGit(active);
-          void refreshOpenTabsFromDisk(ev.paths);
-          void refreshChanges();
-          void refreshMemory();
-          break;
-        }
-        case 'changes:update': {
-          if (active && ev.workspaceId === active.id) void refreshChanges();
-          break;
-        }
-        case 'toast': {
-          if (ev.message) toast(ev.level ?? 'info', ev.message);
-          break;
-        }
-        default:
-          break;
-      }
-    });
-    return off;
-  }, [api, refreshChanges, refreshMemory, refreshOpenTabsFromDisk, refreshTreeAndGit, toast]);
+  // The app-event bridge lives in its own module; high-frequency deltas/preview updates go to liveStore.
+  useControllerEvents({
+    api, activeWsRef, activeTaskRef, suppressAutoSelectRef, toast,
+    refreshChanges, refreshMemory, refreshOpenTabsFromDisk, refreshTreeAndGit, loadTask,
+    setTasks, setDetail, setActiveTaskId, setPendingApproval, setBridge, setProviderStatuses,
+  });
+
+  const confirmDiscardDirtyTabs = useCallback((): boolean => {
+    if (!tabsRef.current.some((t) => t.dirty)) return true;
+    return window.confirm('You have unsaved file edits. Discard them and switch project?');
+  }, []);
 
   const openProject = useCallback(async () => {
     try {
       const dir = await api.app.chooseDirectory('open');
       if (!dir) return;
+      if (!confirmDiscardDirtyTabs()) return;
       setBusy(true);
       const ws = await api.app.openWorkspace(dir);
       const b = await api.app.bootstrap();
@@ -375,10 +290,11 @@ export function useController() {
     } finally {
       setBusy(false);
     }
-  }, [api, hydrateWorkspace, toast]);
+  }, [api, confirmDiscardDirtyTabs, hydrateWorkspace, toast]);
 
   const openWorkspaceByPath = useCallback(async (path: string) => {
     try {
+      if (path !== activeWsRef.current?.path && !confirmDiscardDirtyTabs()) return;
       setBusy(true);
       const ws = await api.app.openWorkspace(path);
       const b = await api.app.bootstrap();
@@ -393,9 +309,10 @@ export function useController() {
     } finally {
       setBusy(false);
     }
-  }, [api, hydrateWorkspace, toast]);
+  }, [api, confirmDiscardDirtyTabs, hydrateWorkspace, toast]);
 
   const createProject = useCallback(async (name: string, parentDir: string, template: string): Promise<Workspace> => {
+    if (!confirmDiscardDirtyTabs()) throw new Error('Keep or save your open file edits before creating a new project.');
     const ws = await api.app.createProject({ name, parentDir, template: template as Parameters<typeof api.app.createProject>[0]['template'] });
     const b = await api.app.bootstrap();
     settingsRef.current = b.settings;
@@ -406,10 +323,12 @@ export function useController() {
     setTab('preview');
     toast('success', `Created ${ws.name}`);
     return ws;
-  }, [api, hydrateWorkspace, toast]);
+  }, [api, confirmDiscardDirtyTabs, hydrateWorkspace, toast]);
 
   const closeProject = useCallback(async () => {
+    if (!confirmDiscardDirtyTabs()) return;
     try {
+      const previousId = activeWsRef.current?.id;
       await api.app.closeWorkspace();
       const b = await api.app.bootstrap();
       settingsRef.current = b.settings;
@@ -426,14 +345,15 @@ export function useController() {
       setChanges([]);
       setOpenTabs([]);
       setActiveFile(null);
-      setPreview(null);
       setPreviewCommands([]);
       setBridge(b.bridge);
       setMemory([]);
+      setApprovalRules(null);
+      if (previousId) liveStore.clearPreview(previousId);
     } catch (err) {
       toast('error', cleanError(err));
     }
-  }, [api, toast]);
+  }, [api, confirmDiscardDirtyTabs, toast]);
 
   const refreshWorkspaceTree = useCallback(async () => {
     const ws = activeWsRef.current;
@@ -460,29 +380,6 @@ export function useController() {
     if (kind === settingsRef.current.provider) return;
     await updateSettings({ provider: kind });
   }, [updateSettings]);
-
-  const probeSelectedModel = useCallback(async (kind?: ProviderKind, modelOverride?: string): Promise<ModelCapabilities | null> => {
-    const activeKind = kind ?? settingsRef.current.provider;
-    const model = modelOverride ?? settingsRef.current.providers[activeKind].model;
-    if (!model) {
-      toast('warning', 'Select a model first.');
-      return null;
-    }
-    setProbeRunning(true);
-    try {
-      const cap = await api.providers.probeModel(activeKind, model);
-      mergeCap(cap);
-      if (capIsToolReady(cap)) toast('success', `${model} is verified for tool use.`);
-      else if (cap.completionOk) toast('warning', `${model} can chat, but it is not verified for reliable tool use. Build mode stays off for it.`);
-      else toast('error', cap.error ? `Model probe failed: ${cap.error}` : 'Model probe failed.');
-      return cap;
-    } catch (err) {
-      toast('error', cleanError(err));
-      return null;
-    } finally {
-      setProbeRunning(false);
-    }
-  }, [api, mergeCap, toast]);
 
   const testProvider = useCallback(async (kind: ProviderKind) => {
     await refreshProvider(kind);
@@ -554,6 +451,7 @@ export function useController() {
     try {
       await api.tasks.remove(taskId);
       setTasks((prev) => prev.filter((t) => t.id !== taskId));
+      liveStore.clearStream(taskId);
       if (activeTaskRef.current === taskId) {
         activeTaskRef.current = null;
         setActiveTaskId(null);
@@ -563,6 +461,83 @@ export function useController() {
       toast('error', cleanError(err));
     }
   }, [api, toast]);
+
+  const compactTask = useCallback(async (): Promise<TaskDetail | null> => {
+    const id = activeTaskRef.current;
+    if (!id) {
+      toast('info', 'No active task to compact.');
+      return null;
+    }
+    try {
+      const d = await api.tasks.compact(id);
+      setDetail(d);
+      setTasks((prev) => upsertTask(prev, d.task));
+      toast('success', 'Older conversation turns were compacted into a summary.');
+      return d;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    }
+  }, [api, toast]);
+
+  const rewindTask = useCallback(async (turnId: string): Promise<RewindResult | null> => {
+    const id = activeTaskRef.current;
+    if (!id) return null;
+    try {
+      const result = await api.tasks.rewind(id, turnId);
+      if (result.detail) {
+        setDetail(result.detail);
+        setTasks((prev) => upsertTask(prev, result.detail!.task));
+      }
+      const ws = activeWsRef.current;
+      if (ws) {
+        await refreshTreeAndGit(ws);
+        await refreshChanges();
+        await refreshOpenTabsFromDisk(result.files.map((f) => f.path));
+      }
+      toast(result.ok ? 'success' : 'error', result.message);
+      return result;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    }
+  }, [api, refreshChanges, refreshOpenTabsFromDisk, refreshTreeAndGit, toast]);
+
+  const applyHunks = useCallback(async (patchId: string, path: string, decisions: ('accept' | 'reject')[]): Promise<PatchRecord | null> => {
+    try {
+      const patch = await api.changes.applyHunks({ patchId, path, decisions });
+      const ws = activeWsRef.current;
+      if (ws) {
+        await refreshChanges();
+        await refreshTreeAndGit(ws);
+        await refreshOpenTabsFromDisk([path]);
+      }
+      toast('success', `Applied hunk decisions to ${path}.`);
+      return patch;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    }
+  }, [api, refreshChanges, refreshOpenTabsFromDisk, refreshTreeAndGit, toast]);
+
+  const updateApprovalRules = useCallback(async (patch: Partial<ApprovalRules>): Promise<ApprovalRules | null> => {
+    const ws = activeWsRef.current;
+    if (!ws) return null;
+    try {
+      const next = await api.workspace.updateApprovalRules(ws.id, patch);
+      setApprovalRules(next);
+      toast('success', 'Approval rules updated for this project.');
+      return next;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    }
+  }, [api, toast]);
+
+  const queueAgentPrompt = useCallback((text: string, source: string, mode?: TaskMode) => {
+    setQueuedPrompt({ id: `qp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, text, source, mode });
+  }, []);
+  const clearQueuedPrompt = useCallback(() => setQueuedPrompt(null), []);
 
   const resolveApproval = useCallback(async (decision: 'approve' | 'deny') => {
     const approval = pendingApproval;
@@ -592,7 +567,7 @@ export function useController() {
       setPreviewCommandIndex(index);
       setTab('preview');
       const session = await api.runner.start(ws.id, index);
-      setPreview(session);
+      liveStore.setPreview(ws.id, session);
     } catch (err) {
       toast('error', cleanError(err));
     }
@@ -604,7 +579,7 @@ export function useController() {
     try {
       await api.runner.stop(ws.id);
       const status = await api.runner.status(ws.id);
-      if (status) setPreview(status);
+      if (status) liveStore.setPreview(ws.id, status);
     } catch (err) {
       toast('error', cleanError(err));
     }
@@ -616,9 +591,9 @@ export function useController() {
       await stopTask();
       return;
     }
-    const session = preview;
+    const session = liveStore.getPreview(activeWsRef.current?.id);
     if (session && ['starting', 'running'].includes(session.status)) await stopPreview();
-  }, [preview, stopPreview, stopTask]);
+  }, [stopPreview, stopTask]);
 
   const choosePreviewCommand = useCallback((index: number) => {
     setPreviewCommandIndex(index);
@@ -843,16 +818,33 @@ export function useController() {
   const currentProvider = settings.provider;
   const currentModel = settings.providers[currentProvider].model;
   const currentCap = useMemo(() => caps.find((c) => c.provider === currentProvider && c.model === currentModel) ?? null, [caps, currentProvider, currentModel]);
+  const contextUsage = useMemo<ContextUsage>(() => {
+    const info = (models[currentProvider] ?? []).find((m) => m.id === currentModel);
+    const limitTokens = info?.contextLength && info.contextLength > 0 ? info.contextLength : settings.providers[currentProvider].contextTokens;
+    let used = 0;
+    if (detail) {
+      for (const m of detail.messages) {
+        if (m.role === 'tool') continue;
+        used += 4 + estimateTokens(m.content);
+      }
+      for (const r of detail.receipts) {
+        used += estimateTokens(r.summary ?? '');
+        if (r.resultJson) used += estimateTokens(r.resultJson.slice(0, 8000));
+      }
+    }
+    return { usedTokens: used, limitTokens };
+  }, [detail, models, currentProvider, currentModel, settings]);
   const runningTask = Boolean(detail && ['inspecting', 'planning', 'executing', 'waiting_for_approval', 'running_checks', 'reconnecting'].includes(detail.task.state));
   const hasPendingApproval = Boolean(pendingApproval);
 
   return {
     api, ready, startupError, settings, workspaces, workspace, tasks, activeTaskId, detail, tree, gitStatus, changes, memory, bridge,
     providerStatuses, models, caps, providerBusy, probeRunning, toolchains, appVersion, dataDir, tab, openTabs, activeFile, pendingReveal,
-    preview, previewCommands, previewCommandIndex, rollbackNotice, rollingBack, pendingApproval, resolvingApproval, toasts, busy,
-    settingsOpen, settingsTab, onboardingOpen, newProjectOpen, currentProvider, currentModel, currentCap, runningTask, hasPendingApproval,
+    previewCommands, previewCommandIndex, rollbackNotice, rollingBack, pendingApproval, resolvingApproval, toasts, busy,
+    settingsOpen, settingsTab, onboardingOpen, newProjectOpen, paletteOpen, approvalRules, queuedPrompt,
+    currentProvider, currentModel, currentCap, contextUsage, runningTask, hasPendingApproval,
     setters: {
-      setTab, setActiveFile, setSettingsOpen: _setSettingsOpen, setSettingsTab, setOnboardingOpen: _setOnboardingOpen, setNewProjectOpen: _setNewProjectOpen, setPendingReveal, setPreviewCommandIndex: choosePreviewCommand,
+      setTab, setActiveFile, setSettingsOpen: _setSettingsOpen, setSettingsTab, setOnboardingOpen: _setOnboardingOpen, setNewProjectOpen: _setNewProjectOpen, setPaletteOpen: _setPaletteOpen, setPendingReveal, setPreviewCommandIndex: choosePreviewCommand,
       setPendingApproval, setRollbackNotice,
     },
     actions: {
@@ -860,8 +852,8 @@ export function useController() {
       probeSelectedModel, testProvider, refreshProvider, selectTask, newTask, sendTask, pauseTask, stopTask, resumeTask, reconcileTask, removeTask,
       resolveApproval, runProject, stopPreview, stopActive, openFile, updateBuffer, saveFile, reloadTab, closeTab, createEntry, renameEntry, deleteEntry,
       attachActiveFile, attachImage, rollbackPatch, retryBridge, addMemory, updateMemory, removeMemory, finishOnboarding,
+      compactTask, rewindTask, applyHunks, updateApprovalRules, queueAgentPrompt, clearQueuedPrompt,
     },
   };
 }
 export type Controller = ReturnType<typeof useController>;
-

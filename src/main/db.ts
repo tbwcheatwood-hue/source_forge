@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type {
   ApprovalRequest,
+  ApprovalRules,
   ChatMessage,
   Checkpoint,
   MemoryEntry,
@@ -12,8 +13,14 @@ import type {
   TaskDetail,
   TaskMode,
   TaskState,
+  SubagentRun,
+  SubagentRunStatus,
+  SubagentStep,
+  SubagentStructuredResult,
   TaskSummary,
   ToolReceipt,
+  TurnCheckpoint,
+  TurnCheckpointFile,
   Workspace,
 } from '../shared/contracts';
 import { recoveryState } from '../shared/state';
@@ -21,80 +28,221 @@ import { nowIso, safeJsonParse } from './util';
 
 type Row = Record<string, unknown>;
 
-const SCHEMA_VERSION = 1;
+interface Migration {
+  version: number;
+  up: (db: DatabaseSync) => void;
+}
+
+const MIGRATIONS: Migration[] = [
+  {
+    version: 1,
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS workspaces (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+          has_git INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, last_opened_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS tasks (
+          id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, goal TEXT NOT NULL, mode TEXT NOT NULL,
+          state TEXT NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL, project_root TEXT NOT NULL,
+          base_revision TEXT, error TEXT, verified INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+          llm_messages TEXT NOT NULL DEFAULT '[]', plan TEXT NOT NULL DEFAULT '[]', attachments TEXT NOT NULL DEFAULT '[]',
+          files_changed INTEGER NOT NULL DEFAULT 0, checks_passed INTEGER, checks_total INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL,
+          role TEXT NOT NULL, content TEXT NOT NULL, tool_call_id TEXT, tool_name TEXT,
+          attachments TEXT, created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, seq);
+        CREATE TABLE IF NOT EXISTS receipts (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL,
+          tool_call_id TEXT NOT NULL, tool_name TEXT NOT NULL, bridge_tool TEXT, args_json TEXT NOT NULL,
+          args_hash TEXT NOT NULL, result_json TEXT, summary TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
+          risk TEXT NOT NULL, approval_id TEXT, suspicious INTEGER NOT NULL DEFAULT 0,
+          started_at TEXT NOT NULL, finished_at TEXT, duration_ms INTEGER, exit_code INTEGER,
+          stdout TEXT, stderr TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_receipts_task ON receipts(task_id, seq);
+        CREATE TABLE IF NOT EXISTS approvals (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL,
+          tool_call_id TEXT, kind TEXT NOT NULL, tool_name TEXT NOT NULL, bridge_tool TEXT,
+          arguments_json TEXT NOT NULL, args_hash TEXT NOT NULL, workspace_id TEXT NOT NULL,
+          workspace_path TEXT NOT NULL, summary TEXT NOT NULL, risk TEXT NOT NULL,
+          files_json TEXT NOT NULL DEFAULT '[]', command TEXT, created_at TEXT NOT NULL,
+          decided_at TEXT, status TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_approvals_task ON approvals(task_id, seq);
+        CREATE TABLE IF NOT EXISTS checkpoints (
+          id TEXT PRIMARY KEY, task_id TEXT NOT NULL, workspace_id TEXT NOT NULL, patch_id TEXT,
+          label TEXT NOT NULL, files_json TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS patches (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL,
+          workspace_id TEXT NOT NULL, checkpoint_id TEXT, bridge_patch_id TEXT, title TEXT NOT NULL,
+          files_json TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL, stale INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL, applied_at TEXT, undone_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_patches_ws ON patches(workspace_id, seq);
+        CREATE TABLE IF NOT EXISTS memory (
+          id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+          content TEXT NOT NULL, provenance TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_ws ON memory(workspace_id);
+        CREATE TABLE IF NOT EXISTS model_capabilities (
+          provider TEXT NOT NULL, model TEXT NOT NULL, payload TEXT NOT NULL, checked_at TEXT NOT NULL,
+          PRIMARY KEY (provider, model)
+        );
+      `);
+    },
+  },
+  {
+    version: 2,
+    up: (db) => {
+      const columns = (table: string): Set<string> => {
+        try {
+          return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Row[]).map((r) => String(r.name)));
+        } catch {
+          return new Set();
+        }
+      };
+      const taskCols = columns('tasks');
+      if (!taskCols.has('turn_id')) db.exec('ALTER TABLE tasks ADD COLUMN turn_id TEXT;');
+      if (!taskCols.has('turn_start_index')) db.exec('ALTER TABLE tasks ADD COLUMN turn_start_index INTEGER;');
+      const receiptCols = columns('receipts');
+      if (!receiptCols.has('raw_output_path')) db.exec('ALTER TABLE receipts ADD COLUMN raw_output_path TEXT;');
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS checkpoint_blobs (
+          sha256 TEXT PRIMARY KEY, content BLOB NOT NULL, bytes INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS turn_checkpoints (
+          id TEXT PRIMARY KEY, task_id TEXT NOT NULL, workspace_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+          label TEXT NOT NULL, llm_index INTEGER NOT NULL, files_json TEXT NOT NULL, created_at TEXT NOT NULL,
+          UNIQUE(task_id, turn_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_turn_checkpoints_task ON turn_checkpoints(task_id, created_at);
+        CREATE TABLE IF NOT EXISTS approval_rules (
+          workspace_id TEXT PRIMARY KEY, rules_json TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+      `);
+    },
+  },
+  {
+    version: 3,
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS subagent_runs (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          conversation_id TEXT NOT NULL,
+          turn_id TEXT NOT NULL,
+          tool_call_id TEXT,
+          role TEXT NOT NULL,
+          task TEXT NOT NULL,
+          scope_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL,
+          started_at TEXT NOT NULL,
+          finished_at TEXT,
+          duration_ms INTEGER,
+          step_count INTEGER NOT NULL DEFAULT 0,
+          max_steps INTEGER NOT NULL DEFAULT 6,
+          trace_json TEXT NOT NULL DEFAULT '[]',
+          result_json TEXT,
+          truncated INTEGER NOT NULL DEFAULT 0,
+          raw_tokens_used INTEGER NOT NULL DEFAULT 0,
+          error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_subagent_runs_conv ON subagent_runs(conversation_id, started_at);
+        CREATE INDEX IF NOT EXISTS idx_subagent_runs_tool ON subagent_runs(tool_call_id);
+      `);
+    },
+  },
+  {
+    version: 4,
+    up: (db) => {
+      const cols = new Set((db.prepare('PRAGMA table_info(turn_checkpoints)').all() as Row[]).map((r) => String(r.name)));
+      if (!cols.has('truncated')) db.exec('ALTER TABLE turn_checkpoints ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0;');
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_checkpoints_task ON checkpoints(task_id, created_at);
+        CREATE INDEX IF NOT EXISTS idx_patches_task ON patches(task_id, seq);
+      `);
+    },
+  },
+];
+
+const SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;
+const DEFAULT_RULES: ApprovalRules = { autoApproveReadOnlyShell: false, autoApproveWriteDirs: [] };
 
 export class Store {
   private db: DatabaseSync;
+  private pendingMessageUpdates = new Map<string, string>();
+  private batchTimer: NodeJS.Timeout | null = null;
 
   constructor(file: string) {
     if (file !== ':memory:') mkdirSync(dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;');
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;');
     this.migrate();
   }
 
   private migrate(): void {
-    const version = this.scalar('PRAGMA user_version') as number;
+    const version = Number(this.scalar('PRAGMA user_version') ?? 0);
     if (version >= SCHEMA_VERSION) return;
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS workspaces (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
-        has_git INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, last_opened_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS tasks (
-        id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, goal TEXT NOT NULL, mode TEXT NOT NULL,
-        state TEXT NOT NULL, model TEXT NOT NULL, provider TEXT NOT NULL, project_root TEXT NOT NULL,
-        base_revision TEXT, error TEXT, verified INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-        llm_messages TEXT NOT NULL DEFAULT '[]', plan TEXT NOT NULL DEFAULT '[]', attachments TEXT NOT NULL DEFAULT '[]',
-        files_changed INTEGER NOT NULL DEFAULT 0, checks_passed INTEGER, checks_total INTEGER
-      );
-      CREATE TABLE IF NOT EXISTS messages (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL,
-        role TEXT NOT NULL, content TEXT NOT NULL, tool_call_id TEXT, tool_name TEXT,
-        attachments TEXT, created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, seq);
-      CREATE TABLE IF NOT EXISTS receipts (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL,
-        tool_call_id TEXT NOT NULL, tool_name TEXT NOT NULL, bridge_tool TEXT, args_json TEXT NOT NULL,
-        args_hash TEXT NOT NULL, result_json TEXT, summary TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
-        risk TEXT NOT NULL, approval_id TEXT, suspicious INTEGER NOT NULL DEFAULT 0,
-        started_at TEXT NOT NULL, finished_at TEXT, duration_ms INTEGER, exit_code INTEGER,
-        stdout TEXT, stderr TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_receipts_task ON receipts(task_id, seq);
-      CREATE TABLE IF NOT EXISTS approvals (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL,
-        tool_call_id TEXT, kind TEXT NOT NULL, tool_name TEXT NOT NULL, bridge_tool TEXT,
-        arguments_json TEXT NOT NULL, args_hash TEXT NOT NULL, workspace_id TEXT NOT NULL,
-        workspace_path TEXT NOT NULL, summary TEXT NOT NULL, risk TEXT NOT NULL,
-        files_json TEXT NOT NULL DEFAULT '[]', command TEXT, created_at TEXT NOT NULL,
-        decided_at TEXT, status TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_approvals_task ON approvals(task_id, seq);
-      CREATE TABLE IF NOT EXISTS checkpoints (
-        id TEXT PRIMARY KEY, task_id TEXT NOT NULL, workspace_id TEXT NOT NULL, patch_id TEXT,
-        label TEXT NOT NULL, files_json TEXT NOT NULL, created_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS patches (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, task_id TEXT NOT NULL,
-        workspace_id TEXT NOT NULL, checkpoint_id TEXT, bridge_patch_id TEXT, title TEXT NOT NULL,
-        files_json TEXT NOT NULL, source TEXT NOT NULL, status TEXT NOT NULL, stale INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL, applied_at TEXT, undone_at TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_patches_ws ON patches(workspace_id, seq);
-      CREATE TABLE IF NOT EXISTS memory (
-        id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
-        content TEXT NOT NULL, provenance TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_memory_ws ON memory(workspace_id);
-      CREATE TABLE IF NOT EXISTS model_capabilities (
-        provider TEXT NOT NULL, model TEXT NOT NULL, payload TEXT NOT NULL, checked_at TEXT NOT NULL,
-        PRIMARY KEY (provider, model)
-      );
-    `);
-    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    for (const migration of MIGRATIONS) {
+      if (migration.version <= version) continue;
+      this.transaction(() => {
+        migration.up(this.db);
+        this.db.exec(`PRAGMA user_version = ${migration.version};`);
+      });
+    }
+  }
+
+  /** Run a synchronous function inside one SQLite transaction. */
+  transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        /* transaction already closed */
+      }
+      throw err;
+    }
+  }
+
+  /** Queue a streaming message content update; flushed in one transaction on a short timer. */
+  queueMessageUpdate(id: string, content: string): void {
+    this.pendingMessageUpdates.set(id, content);
+    if (this.batchTimer) return;
+    this.batchTimer = setTimeout(() => {
+      this.batchTimer = null;
+      this.flushBatchedWrites();
+    }, 150);
+    this.batchTimer.unref?.();
+  }
+
+  /** Flush all queued high-frequency writes atomically. */
+  flushBatchedWrites(): void {
+    if (this.batchTimer) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = null;
+    }
+    if (!this.pendingMessageUpdates.size) return;
+    const pending = Array.from(this.pendingMessageUpdates.entries());
+    this.pendingMessageUpdates.clear();
+    try {
+      this.transaction(() => {
+        const stmt = this.db.prepare('UPDATE messages SET content = ? WHERE id = ?');
+        for (const [id, content] of pending) stmt.run(content, id);
+      });
+    } catch {
+      /* database is closing or busy; the final direct update still runs */
+    }
   }
 
   private scalar(sql: string): unknown {
@@ -103,6 +251,7 @@ export class Store {
   }
 
   close(): void {
+    this.flushBatchedWrites();
     this.db.close();
   }
 
@@ -182,6 +331,8 @@ export class Store {
       updatedAt: String(r.updated_at),
       filesChanged: Number(r.files_changed ?? 0),
       openApprovals: Number(open.c ?? 0),
+      turnId: (r.turn_id as string | null) ?? null,
+      turnStartIndex: r.turn_start_index === null || r.turn_start_index === undefined ? null : Number(r.turn_start_index),
     };
   }
 
@@ -218,7 +369,7 @@ export class Store {
     return rows.map((r) => this.taskFromRow(r));
   }
 
-  updateTask(id: string, patch: Partial<{ state: TaskState; error: string | null; verified: boolean | null; llmMessages: unknown[]; plan: string[]; baseRevision: string | null; model: string; provider: string; filesChanged: number; checksPassed: number | null; checksTotal: number | null; mode: TaskMode }>): void {
+  updateTask(id: string, patch: Partial<{ state: TaskState; error: string | null; verified: boolean | null; llmMessages: unknown[]; plan: string[]; baseRevision: string | null; model: string; provider: string; filesChanged: number; checksPassed: number | null; checksTotal: number | null; mode: TaskMode; turnId: string | null; turnStartIndex: number | null }>): void {
     const sets: string[] = ['updated_at = ?'];
     const vals: (string | number | null)[] = [nowIso()];
     const add = (col: string, val: string | number | null) => {
@@ -237,6 +388,8 @@ export class Store {
     if (patch.checksPassed !== undefined) add('checks_passed', patch.checksPassed);
     if (patch.checksTotal !== undefined) add('checks_total', patch.checksTotal);
     if (patch.mode !== undefined) add('mode', patch.mode);
+    if (patch.turnId !== undefined) add('turn_id', patch.turnId);
+    if (patch.turnStartIndex !== undefined) add('turn_start_index', patch.turnStartIndex);
     vals.push(id);
     this.db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
   }
@@ -269,10 +422,88 @@ export class Store {
   }
 
   deleteTask(id: string): void {
-    for (const table of ['messages', 'receipts', 'approvals', 'checkpoints', 'patches', 'tasks']) {
-      const col = table === 'tasks' ? 'id' : 'task_id';
-      this.db.prepare(`DELETE FROM ${table} WHERE ${col} = ?`).run(id);
-    }
+    this.transaction(() => {
+      for (const table of ['messages', 'receipts', 'approvals', 'checkpoints', 'turn_checkpoints', 'subagent_runs', 'patches', 'tasks']) {
+        const col = table === 'tasks' ? 'id' : table === 'subagent_runs' ? 'conversation_id' : 'task_id';
+        this.db.prepare(`DELETE FROM ${table} WHERE ${col} = ?`).run(id);
+      }
+      this.gcCheckpointBlobs();
+    });
+  }
+
+  // ---- subagent runs ----------------------------------------------------
+  private subagentRunFromRow(r: Row): SubagentRun {
+    return {
+      id: String(r.id),
+      conversationId: String(r.conversation_id),
+      turnId: String(r.turn_id),
+      toolCallId: (r.tool_call_id as string | null) ?? null,
+      role: String(r.role) === 'verifier' ? 'verifier' : 'scout',
+      task: String(r.task),
+      scope: safeJsonParse<string[]>(String(r.scope_json ?? '[]'), []),
+      status: String(r.status) as SubagentRunStatus,
+      startedAt: String(r.started_at),
+      finishedAt: (r.finished_at as string | null) ?? null,
+      durationMs: r.duration_ms === null || r.duration_ms === undefined ? null : Number(r.duration_ms),
+      stepCount: Number(r.step_count ?? 0),
+      maxSteps: Number(r.max_steps ?? 6),
+      trace: safeJsonParse<SubagentStep[]>(String(r.trace_json ?? '[]'), []),
+      result: r.result_json ? safeJsonParse<SubagentStructuredResult | null>(String(r.result_json), null) : null,
+      truncated: Boolean(r.truncated),
+      rawTokensUsed: Number(r.raw_tokens_used ?? 0),
+      error: (r.error as string | null) ?? null,
+    };
+  }
+
+  createSubagentRun(run: SubagentRun): void {
+    this.db
+      .prepare(
+        `INSERT INTO subagent_runs(id,conversation_id,turn_id,tool_call_id,role,task,scope_json,status,started_at,finished_at,duration_ms,step_count,max_steps,trace_json,result_json,truncated,raw_tokens_used,error)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        run.id, run.conversationId, run.turnId, run.toolCallId, run.role, run.task, JSON.stringify(run.scope), run.status,
+        run.startedAt, run.finishedAt, run.durationMs, run.stepCount, run.maxSteps, JSON.stringify(run.trace),
+        run.result ? JSON.stringify(run.result) : null, run.truncated ? 1 : 0, run.rawTokensUsed, run.error,
+      );
+  }
+
+  updateSubagentRun(
+    id: string,
+    patch: Partial<Pick<SubagentRun, 'status' | 'finishedAt' | 'durationMs' | 'stepCount' | 'maxSteps' | 'trace' | 'result' | 'truncated' | 'rawTokensUsed' | 'error'>>,
+  ): void {
+    const sets: string[] = [];
+    const vals: (string | number | null)[] = [];
+    const add = (col: string, val: string | number | null) => {
+      sets.push(`${col} = ?`);
+      vals.push(val);
+    };
+    if (patch.status !== undefined) add('status', patch.status);
+    if (patch.finishedAt !== undefined) add('finished_at', patch.finishedAt);
+    if (patch.durationMs !== undefined) add('duration_ms', patch.durationMs);
+    if (patch.stepCount !== undefined) add('step_count', patch.stepCount);
+    if (patch.maxSteps !== undefined) add('max_steps', patch.maxSteps);
+    if (patch.trace !== undefined) add('trace_json', JSON.stringify(patch.trace));
+    if (patch.result !== undefined) add('result_json', patch.result ? JSON.stringify(patch.result) : null);
+    if (patch.truncated !== undefined) add('truncated', patch.truncated ? 1 : 0);
+    if (patch.rawTokensUsed !== undefined) add('raw_tokens_used', patch.rawTokensUsed);
+    if (patch.error !== undefined) add('error', patch.error);
+    if (!sets.length) return;
+    vals.push(id);
+    this.db.prepare(`UPDATE subagent_runs SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+  }
+
+  getSubagentRun(id: string): SubagentRun | null {
+    const row = this.db.prepare('SELECT * FROM subagent_runs WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.subagentRunFromRow(row) : null;
+  }
+
+  listSubagentRuns(conversationId: string): SubagentRun[] {
+    return (this.db.prepare('SELECT * FROM subagent_runs WHERE conversation_id = ? ORDER BY seq').all(conversationId) as Row[]).map((r) => this.subagentRunFromRow(r));
+  }
+
+  deleteSubagentRunsFrom(conversationId: string, startedAt: string): void {
+    this.db.prepare('DELETE FROM subagent_runs WHERE conversation_id = ? AND started_at >= ?').run(conversationId, startedAt);
   }
 
   // ---- messages ---------------------------------------------------------
@@ -283,7 +514,21 @@ export class Store {
   }
 
   updateMessage(id: string, content: string): void {
+    this.pendingMessageUpdates.delete(id);
     this.db.prepare('UPDATE messages SET content = ? WHERE id = ?').run(content, id);
+  }
+
+  /** Delete one message and every later message in the task (conversation rewind). */
+  deleteMessagesFrom(taskId: string, messageId: string): number {
+    const row = this.db.prepare('SELECT seq FROM messages WHERE task_id = ? AND id = ?').get(taskId, messageId) as Row | undefined;
+    if (!row) return 0;
+    const seq = Number(row.seq);
+    const res = this.db.prepare('DELETE FROM messages WHERE task_id = ? AND seq >= ?').run(taskId, seq);
+    for (const id of Array.from(this.pendingMessageUpdates.keys())) {
+      const exists = this.db.prepare('SELECT 1 AS one FROM messages WHERE id = ?').get(id);
+      if (!exists) this.pendingMessageUpdates.delete(id);
+    }
+    return Number(res.changes ?? 0);
   }
 
   listMessages(taskId: string): ChatMessage[] {
@@ -324,16 +569,17 @@ export class Store {
       exitCode: r.exit_code === null || r.exit_code === undefined ? null : Number(r.exit_code),
       stdout: (r.stdout as string | null) ?? null,
       stderr: (r.stderr as string | null) ?? null,
+      rawOutputPath: (r.raw_output_path as string | null) ?? null,
     };
   }
 
   createReceipt(r: ToolReceipt): void {
     this.db
       .prepare(
-        `INSERT INTO receipts(id,task_id,tool_call_id,tool_name,bridge_tool,args_json,args_hash,result_json,summary,status,risk,approval_id,suspicious,started_at,finished_at,duration_ms,exit_code,stdout,stderr)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO receipts(id,task_id,tool_call_id,tool_name,bridge_tool,args_json,args_hash,result_json,summary,status,risk,approval_id,suspicious,started_at,finished_at,duration_ms,exit_code,stdout,stderr,raw_output_path)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
-      .run(r.id, r.taskId, r.toolCallId, r.toolName, r.bridgeTool, r.argsJson, r.argsHash, r.resultJson, r.summary, r.status, r.risk, r.approvalId, r.suspicious ? 1 : 0, r.startedAt, r.finishedAt, r.durationMs, r.exitCode, r.stdout, r.stderr);
+      .run(r.id, r.taskId, r.toolCallId, r.toolName, r.bridgeTool, r.argsJson, r.argsHash, r.resultJson, r.summary, r.status, r.risk, r.approvalId, r.suspicious ? 1 : 0, r.startedAt, r.finishedAt, r.durationMs, r.exitCode, r.stdout, r.stderr, r.rawOutputPath ?? null);
   }
 
   updateReceipt(id: string, patch: Partial<ToolReceipt>): void {
@@ -355,6 +601,7 @@ export class Store {
     if (patch.exitCode !== undefined) add('exit_code', patch.exitCode);
     if (patch.stdout !== undefined) add('stdout', patch.stdout);
     if (patch.stderr !== undefined) add('stderr', patch.stderr);
+    if (patch.rawOutputPath !== undefined) add('raw_output_path', patch.rawOutputPath);
     if (!sets.length) return;
     vals.push(id);
     this.db.prepare(`UPDATE receipts SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
@@ -423,6 +670,22 @@ export class Store {
     this.db.prepare("UPDATE approvals SET status = 'expired', decided_at = ? WHERE task_id = ? AND status = 'pending'").run(nowIso(), taskId);
   }
 
+  deleteApprovalsFrom(taskId: string, createdAt: string): void {
+    this.db.prepare('DELETE FROM approvals WHERE task_id = ? AND created_at >= ?').run(taskId, createdAt);
+  }
+
+  deleteReceiptsFrom(taskId: string, startedAt: string): void {
+    this.db.prepare('DELETE FROM receipts WHERE task_id = ? AND started_at >= ?').run(taskId, startedAt);
+  }
+
+  countAppliedPatchFiles(taskId: string): number {
+    const files = new Set<string>();
+    for (const patch of this.listPatches(taskId)) {
+      if (patch.status === 'applied') for (const f of patch.files) files.add(f.path);
+    }
+    return files.size;
+  }
+
   // ---- checkpoints and patches -----------------------------------------
   createCheckpoint(c: Checkpoint): void {
     this.db.prepare('INSERT INTO checkpoints(id,task_id,workspace_id,patch_id,label,files_json,created_at) VALUES(?,?,?,?,?,?,?)').run(c.id, c.taskId, c.workspaceId, c.patchId, c.label, c.filesJson, c.createdAt);
@@ -430,6 +693,113 @@ export class Store {
 
   listCheckpoints(taskId: string): Checkpoint[] {
     return this.db.prepare('SELECT * FROM checkpoints WHERE task_id = ? ORDER BY created_at').all(taskId) as unknown as Checkpoint[];
+  }
+
+  // ---- turn checkpoints (content-addressed workspace snapshots) ---------
+  hasBlob(sha256: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 AS one FROM checkpoint_blobs WHERE sha256 = ?').get(sha256));
+  }
+
+  putBlob(sha256: string, content: Buffer): void {
+    this.db.prepare('INSERT OR IGNORE INTO checkpoint_blobs(sha256,content,bytes) VALUES(?,?,?)').run(sha256, content, content.length);
+  }
+
+  getBlob(sha256: string): Buffer | null {
+    const row = this.db.prepare('SELECT content FROM checkpoint_blobs WHERE sha256 = ?').get(sha256) as Row | undefined;
+    if (!row) return null;
+    return Buffer.from(row.content as Uint8Array);
+  }
+
+  /** Remove content-addressed blobs that no remaining turn checkpoint references. */
+  gcCheckpointBlobs(): number {
+    const referenced = new Set<string>();
+    const checkpoints = this.db.prepare('SELECT files_json FROM turn_checkpoints').all() as Row[];
+    for (const row of checkpoints) {
+      const files = safeJsonParse<TurnCheckpointFile[]>(String(row.files_json ?? '[]'), []);
+      for (const file of files) if (file && typeof file.sha256 === 'string' && file.sha256) referenced.add(file.sha256);
+    }
+    const blobs = this.db.prepare('SELECT sha256 FROM checkpoint_blobs').all() as Row[];
+    let removed = 0;
+    for (const row of blobs) {
+      const sha = String(row.sha256);
+      if (referenced.has(sha)) continue;
+      this.db.prepare('DELETE FROM checkpoint_blobs WHERE sha256 = ?').run(sha);
+      removed += 1;
+    }
+    return removed;
+  }
+
+  private turnCheckpointFromRow(r: Row): TurnCheckpoint {
+    return {
+      id: String(r.id),
+      taskId: String(r.task_id),
+      workspaceId: String(r.workspace_id),
+      turnId: String(r.turn_id),
+      label: String(r.label),
+      llmIndex: Number(r.llm_index),
+      files: safeJsonParse<TurnCheckpointFile[]>(String(r.files_json), []),
+      ...(r.truncated ? { truncated: true } : {}),
+      createdAt: String(r.created_at),
+    };
+  }
+
+  createTurnCheckpoint(c: TurnCheckpoint): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO turn_checkpoints(id,task_id,workspace_id,turn_id,label,llm_index,files_json,truncated,created_at) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(c.id, c.taskId, c.workspaceId, c.turnId, c.label, c.llmIndex, JSON.stringify(c.files), c.truncated ? 1 : 0, c.createdAt);
+  }
+
+  getTurnCheckpointByTurn(taskId: string, turnId: string): TurnCheckpoint | null {
+    const row = this.db.prepare('SELECT * FROM turn_checkpoints WHERE task_id = ? AND turn_id = ?').get(taskId, turnId) as Row | undefined;
+    return row ? this.turnCheckpointFromRow(row) : null;
+  }
+
+  getTurnCheckpoint(id: string): TurnCheckpoint | null {
+    const row = this.db.prepare('SELECT * FROM turn_checkpoints WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.turnCheckpointFromRow(row) : null;
+  }
+
+  listTurnCheckpoints(taskId: string): TurnCheckpoint[] {
+    return (this.db.prepare('SELECT * FROM turn_checkpoints WHERE task_id = ? ORDER BY created_at').all(taskId) as Row[]).map((r) => this.turnCheckpointFromRow(r));
+  }
+
+  deleteTurnCheckpointsFrom(taskId: string, createdAt: string): void {
+    this.db.prepare('DELETE FROM turn_checkpoints WHERE task_id = ? AND created_at >= ?').run(taskId, createdAt);
+  }
+
+  markPatchesUndoneFrom(taskId: string, createdAt: string): void {
+    this.db.prepare("UPDATE patches SET status = 'undone', undone_at = ?, stale = 0 WHERE task_id = ? AND status = 'applied' AND created_at >= ?").run(nowIso(), taskId, createdAt);
+  }
+
+  // ---- approval rules ---------------------------------------------------
+  getApprovalRules(workspaceId: string): ApprovalRules | null {
+    const row = this.db.prepare('SELECT rules_json FROM approval_rules WHERE workspace_id = ?').get(workspaceId) as Row | undefined;
+    if (!row) return null;
+    const parsed = safeJsonParse<Partial<ApprovalRules>>(String(row.rules_json), {});
+    return {
+      autoApproveReadOnlyShell: Boolean(parsed.autoApproveReadOnlyShell),
+      autoApproveWriteDirs: Array.isArray(parsed.autoApproveWriteDirs) ? parsed.autoApproveWriteDirs.map(String) : [],
+    };
+  }
+
+  setApprovalRules(workspaceId: string, rules: ApprovalRules): ApprovalRules {
+    const clean: ApprovalRules = {
+      autoApproveReadOnlyShell: Boolean(rules.autoApproveReadOnlyShell),
+      autoApproveWriteDirs: DEFAULT_RULES.autoApproveWriteDirs,
+    };
+    clean.autoApproveWriteDirs = Array.from(new Set((rules.autoApproveWriteDirs ?? [])
+      .map((d) => String(d).trim())
+      .filter((d) => d && !d.includes('..') && !d.startsWith('/') && !d.startsWith('\\') && !/^[A-Za-z]:/.test(d))
+      .map((d) => d.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, ''))
+      .filter(Boolean)));
+    this.db
+      .prepare('INSERT INTO approval_rules(workspace_id,rules_json,updated_at) VALUES(?,?,?) ON CONFLICT(workspace_id) DO UPDATE SET rules_json=excluded.rules_json, updated_at=excluded.updated_at')
+      .run(workspaceId, JSON.stringify(clean), nowIso());
+    return clean;
+  }
+
+  deleteApprovalRules(workspaceId: string): void {
+    this.db.prepare('DELETE FROM approval_rules WHERE workspace_id = ?').run(workspaceId);
   }
 
   private patchFromRow(r: Row): PatchRecord {
@@ -552,6 +922,7 @@ export class Store {
       this.db.prepare('UPDATE tasks SET state = ?, error = ?, updated_at = ? WHERE id = ?').run(next, 'Interrupted by app restart. Review evidence before continuing.', nowIso(), id);
       recovered.push({ taskId: id, state: next, hadRunningReceipt });
     }
+    this.db.prepare("UPDATE subagent_runs SET status = 'error', error = ?, finished_at = ? WHERE status = 'running'").run('Interrupted by app restart.', nowIso());
     return recovered;
   }
 
@@ -565,6 +936,8 @@ export class Store {
       approvals: this.listApprovals(taskId),
       patches: this.listPatches(taskId),
       checkpoints: this.listCheckpoints(taskId),
+      turnCheckpoints: this.listTurnCheckpoints(taskId),
+      subagentRuns: this.listSubagentRuns(taskId),
       plan: this.getTaskPlan(taskId),
     };
   }

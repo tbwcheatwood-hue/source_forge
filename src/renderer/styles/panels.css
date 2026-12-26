@@ -1,0 +1,38 @@
+/** ---- Main panels ---- */
+.tabs {
+  display: flex;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--bg-panel-2);
+  flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.tabs::-webkit-scrollbar { height: 0; }
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 11px 14px;
+  background: transparent;
+  color: var(--muted);
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: color .12s, border-color .12s;
+}
+.tab:hover:not(.inactive) { color: var(--text); background: var(--bg-hover); }
+.tab.active { color: var(--accent-2); border-bottom-color: var(--accent-2); }
+.tab.inactive { color: var(--muted); opacity: .45; cursor: default; }
+.tab-badge { background: var(--accent); color: white; border-radius: 5px; padding: 1px 5px; font-size: 10px; font-weight: 600; }
+.tab-badge.warn { background: var(--amber); }
+.tab-badge.err { background: var(--red); }
+
+.main-body { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.panel.active { display: flex; }
+.panel > * { flex: 1; min-width: 0; min-height: 0; }
+
+.panel-scroll { flex: 1; overflow: auto; }
+

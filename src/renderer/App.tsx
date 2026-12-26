@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Component, useEffect, useState, type ReactNode } from 'react';
 import { CheckCircle2, Code2, FlaskConical, GitCompareArrows, Globe2, LoaderCircle, Pencil, RefreshCw, Terminal as TerminalIcon, Trash2 } from 'lucide-react';
 import { TopBar } from './components/TopBar';
 import { WorkspaceSidebar, Rail } from './components/Sidebar';
@@ -7,11 +7,13 @@ import { CodePanel } from './components/CodePanel';
 import { ChangesPanel } from './components/ChangesPanel';
 import { TerminalPanel } from './components/TerminalPanel';
 import { ConversationPanel } from './components/ConversationPanel';
+import { CommandPalette } from './components/CommandPalette';
+import { useDialogFocus } from './components/useDialogFocus';
 import { useController, type Controller, type MainTab } from './state/useController';
 
 import type { AppSettings, MemoryEntry, ProviderConfig, ProviderKind, Workspace } from '../shared/contracts';
 import { providerLabel, SUPPORTED_OPERATIONS } from '../shared/defaults';
-import { capLabel, cleanError } from './lib';
+import { capIsToolReady, capLabel, cleanError } from './lib';
 
 interface AppProps {
   controller: Controller;
@@ -25,13 +27,14 @@ const MAIN_TABS: { id: MainTab; label: string; Icon: typeof Globe2 }[] = [
 ];
 
 export function App({ controller }: AppProps) {
-  const { settings, workspace, tab, activeFile, pendingReveal, preview, previewCommands, previewCommandIndex, changes, gitStatus, memory, bridge, toasts, settingsOpen, onboardingOpen, newProjectOpen, runningTask, hasPendingApproval } = controller;
-  const { setTab, setActiveFile, setSettingsOpen, setOnboardingOpen, setNewProjectOpen, setPendingReveal, setPendingApproval } = controller.setters;
+  const { settings, workspace, tab, activeFile, pendingReveal, changes, gitStatus, memory, bridge, toasts, settingsOpen, onboardingOpen, newProjectOpen, paletteOpen, runningTask, hasPendingApproval } = controller;
+  const { setTab, setSettingsOpen, setOnboardingOpen, setNewProjectOpen, setPaletteOpen, setPendingReveal, setPendingApproval } = controller.setters;
   const { toast, openFile, createEntry, renameEntry, deleteEntry, attachActiveFile, attachImage, rollbackPatch, retryBridge, addMemory, updateMemory, removeMemory, resolveApproval, runProject, stopPreview } = controller.actions;
 
-  const rootRef = useRef<HTMLDivElement | null>(null);
   const themeMode = settings.appearance?.theme ?? 'dark';
   const [systemDark, setSystemDark] = useState(() => (typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)').matches : true));
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [focusSignal, setFocusSignal] = useState(0);
   const theme: 'dark' | 'light' = themeMode === 'system' ? (systemDark ? 'dark' : 'light') : themeMode;
 
   useEffect(() => {
@@ -47,8 +50,19 @@ export function App({ controller }: AppProps) {
   }, []);
 
   useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [setPaletteOpen]);
+
+  useEffect(() => {
     if (!workspace) return;
-    void (controller.setters as { refreshWorkspaceTree?: (() => void) | undefined }).refreshWorkspaceTree?.();
+    void controller.actions.refreshWorkspaceTree();
   }, [workspace]);
 
   useEffect(() => {
@@ -69,11 +83,16 @@ export function App({ controller }: AppProps) {
   const bridgeDot = bridge.state === 'connected' ? '' : bridge.state === 'connecting' ? 'warn' : 'off';
 
   return (
-    <div className="app" ref={rootRef}>
-      <TopBar ctrl={controller} zen={false} onToggleZen={() => {}} />
-      <div className="workbench">
-        <Rail ctrl={controller} sidebarCollapsed={false} onToggleSidebar={() => {}} onQuickSearch={() => {}} />
-        <WorkspaceSidebar ctrl={controller} focusSignal={0} />
+    <div className="app">
+      <TopBar ctrl={controller} />
+      <div className={`workbench ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
+        <Rail
+          ctrl={controller}
+          sidebarCollapsed={sidebarCollapsed}
+          onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+          onQuickSearch={() => { setSidebarCollapsed(false); setFocusSignal((v) => v + 1); }}
+        />
+        {!sidebarCollapsed && <WorkspaceSidebar ctrl={controller} focusSignal={focusSignal} />}
         <main className="main">
           <nav className="tabs" role="tablist" aria-label="Main panels">
             {MAIN_TABS.map(({ id, label, Icon }) => (
@@ -92,20 +111,20 @@ export function App({ controller }: AppProps) {
           </nav>
           <div className="main-body">
             <section className={`panel ${tab === 'preview' ? 'active' : 'inactive'}`} role="tabpanel" aria-label="Preview">
-              <PreviewPanel ctrl={controller} active={tab === 'preview'} />
+              <PanelBoundary label="Preview"><PreviewPanel ctrl={controller} active={tab === 'preview'} /></PanelBoundary>
             </section>
             <section className={`panel ${tab === 'code' ? 'active' : 'inactive'}`} role="tabpanel" aria-label="Code">
-              <CodePanel ctrl={controller} active={tab === 'code'} theme={theme} />
+              <PanelBoundary label="Code"><CodePanel ctrl={controller} active={tab === 'code'} theme={theme} /></PanelBoundary>
             </section>
             <section className={`panel ${tab === 'changes' ? 'active' : 'inactive'}`} role="tabpanel" aria-label="Changes">
-              <ChangesPanel ctrl={controller} active={tab === 'changes'} />
+              <PanelBoundary label="Changes"><ChangesPanel ctrl={controller} active={tab === 'changes'} /></PanelBoundary>
             </section>
             <section className={`panel ${tab === 'terminal' ? 'active' : 'inactive'}`} role="tabpanel" aria-label="Terminal">
-              <TerminalPanel ctrl={controller} active={tab === 'terminal'} theme={theme} />
+              <PanelBoundary label="Terminal"><TerminalPanel ctrl={controller} active={tab === 'terminal'} theme={theme} /></PanelBoundary>
             </section>
           </div>
         </main>
-        <ConversationPanel ctrl={controller} />
+        <PanelBoundary label="The conversation" className="agent-boundary"><ConversationPanel ctrl={controller} /></PanelBoundary>
       </div>
       <aside className="toast-stack" aria-live="polite" aria-atomic="true">
         {toasts.map((t) => (
@@ -115,6 +134,7 @@ export function App({ controller }: AppProps) {
           </div>
         ))}
       </aside>
+      {paletteOpen && <CommandPalette ctrl={controller} onClose={() => setPaletteOpen(false)} />}
       {settingsOpen && <SettingsModal ctrl={controller} onClose={() => setSettingsOpen(false)} />}
       {onboardingOpen && <OnboardingModal ctrl={controller} onClose={() => setOnboardingOpen(false)} />}
       {newProjectOpen && <NewProjectModal ctrl={controller} onClose={() => setNewProjectOpen(false)} onCreate={(name, template) => { setNewProjectOpen(false); void controller.actions.createProject(name, workspace?.path ?? '', template); }} />}
@@ -130,7 +150,25 @@ export function App({ controller }: AppProps) {
   );
 }
 
-async function reloadAllDirtyTabs() {
+class PanelBoundary extends Component<{ label: string; className?: string; children: ReactNode }, { error: string | null }> {
+  state: { error: string | null } = { error: null };
+
+  static getDerivedStateFromError(error: unknown): { error: string } {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className={`panel-boundary-fallback ${this.props.className ?? ''}`} role="alert">
+          <strong>{this.props.label} stopped rendering.</strong>
+          <span>{this.state.error}</span>
+          <button type="button" className="btn btn-small btn-secondary" onClick={() => this.setState({ error: null })}>Reload panel</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 const MEMORY_KINDS: MemoryEntry['kind'][] = ['note', 'decision', 'pattern', 'command', 'fix', 'limitation', 'rule'];
@@ -159,16 +197,11 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [memForm, setMemForm] = useState<{ id: string | null; kind: MemoryEntry['kind']; title: string; content: string }>({ id: null, kind: 'note', title: '', content: '' });
+  const dialogRef = useDialogFocus<HTMLDivElement>(onClose);
 
   useEffect(() => {
     if (!dirty) setDraft(JSON.parse(JSON.stringify(ctrl.settings)) as AppSettings);
   }, [ctrl.settings, dirty]);
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
 
   useEffect(() => {
     if (settingsTab === 'models' && !dirty) void refreshProvider(providerKind);
@@ -195,6 +228,7 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
         },
         bridge: { ...draft.bridge, allowedOperations: [...draft.bridge.allowedOperations] },
         agent: { ...draft.agent },
+        subagents: { ...(draft.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }) },
         appearance: { ...draft.appearance },
         visionEnabled: Boolean(draft.visionEnabled),
       };
@@ -248,11 +282,13 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
   const modelList = models[providerKind] ?? [];
   const modelIds = Array.from(new Set([...(cfg.model ? [cfg.model] : []), ...modelList.map((m) => m.id)]));
   const cap = caps.find((c) => c.provider === providerKind && c.model === cfg.model);
-  const activeCapLabel = capLabel(caps.find((c) => c.provider === draft.provider && c.model === draft.providers[draft.provider].model));
+  const activeCap = caps.find((c) => c.provider === draft.provider && c.model === draft.providers[draft.provider].model);
+  const activeCapLabel = capLabel(activeCap);
+  const activeCapReady = capIsToolReady(activeCap);
   const bridgeOk = bridge.state === 'connected';
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Settings" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="modal-backdrop" ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Settings" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="modal settings-modal">
         <header className="modal-head">
           <h2>Settings</h2>
@@ -260,7 +296,7 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
         </header>
         <nav className="modal-tabs">
           {(['models', 'bridge', 'permissions', 'memory', 'toolchains', 'appearance', 'limits', 'about'] as const).map((t) => (
-            <button key={t} type="button" className={`modal-tab ${settingsTab === t ? 'active' : ''}`} onClick={() => setSettingsTab(t)}>{t}</button>
+            <button key={t} type="button" className={`modal-tab ${settingsTab === t ? 'active' : ''}`} onClick={() => setSettingsTab(t)}>{t === 'limits' ? 'agent' : t}</button>
           ))}
         </nav>
         <div className="modal-body">
@@ -337,7 +373,7 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
                 </label>
                 {cap && (
                   <div className="cap-summary">
-                    <span className={`cap-chip ${cap.checked && cap.completionOk && cap.toolCallOk && cap.toolRoundTripOk ? 'good' : cap.checked ? 'warn' : ''}`}>{capLabel(cap)}</span>
+                    <span className={`cap-chip ${capIsToolReady(cap) ? 'good' : cap.checked ? 'warn' : ''}`}>{capLabel(cap)}</span>
                     {cap.verifiedAt && <span className="muted small">Tested {new Date(cap.verifiedAt).toLocaleString()}</span>}
                     {cap.steps.length > 0 && (
                       <ul className="cap-steps">
@@ -429,7 +465,7 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
                 <h4>Current capabilities</h4>
                 <dl className="info-grid">
                   <dt>Provider</dt><dd>{providerLabel(draft.provider)} · {draft.providers[draft.provider].model || 'no model selected'}</dd>
-                  <dt>Model tools</dt><dd>{activeCapLabel}{activeCapLabel === 'Tools verified' ? '' : ' (Build mode stays off until a probe verifies tool use)'}</dd>
+                  <dt>Model tools</dt><dd>{activeCapLabel}{activeCapReady ? '' : ' (Build mode stays off until a probe verifies the full Build tool set)'}</dd>
                   <dt>Bridge access</dt><dd>{bridgeOk ? (bridge.readOnly ? 'Read-only' : 'Write enabled, every action needs approval') : 'Not connected'}</dd>
                   <dt>Allowed operations</dt><dd className="mono">{draft.bridge.allowedOperations.length ? draft.bridge.allowedOperations.join(', ') : 'none'}</dd>
                   <dt>Vision</dt><dd>{draft.visionEnabled ? 'Images can be attached when the model supports vision' : 'Images are never sent'}</dd>
@@ -554,6 +590,66 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
                 </div>
                 <div className="settings-note">These limits bound each agent task. Out-of-range values are clamped when saved.</div>
               </div>
+              <div className="settings-card">
+                <h4>SUBAGENTS</h4>
+                <label className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={draft.subagents?.enabled ?? false}
+                    onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }), enabled: e.target.checked }; })}
+                  />
+                  <span>Enable specialist agents <strong>{draft.subagents?.enabled ? 'ON' : 'OFF'}</strong></span>
+                </label>
+                <div className="settings-note">Allow the primary coding agent to delegate research, code inspection, and verification to specialist helpers using your local AI provider. When OFF, Source Forge runs one autonomous coding agent and does not send run_subagent to the model.</div>
+                <details className="settings-advanced">
+                  <summary>Advanced controls</summary>
+                  <div className="settings-grid-2">
+                    <label className="field-col">
+                      <span>Max concurrent helpers (1 – 3)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={3}
+                        value={draft.subagents?.maxConcurrent ?? 1}
+                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }), maxConcurrent: Number(e.target.value) }; })}
+                      />
+                    </label>
+                    <label className="field-col">
+                      <span>Max steps per helper (1 – 8)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={8}
+                        value={draft.subagents?.maxSteps ?? 6}
+                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }), maxSteps: Number(e.target.value) }; })}
+                      />
+                    </label>
+                    <label className="field-col">
+                      <span>Timeout per helper (ms, 5000 – 600000)</span>
+                      <input
+                        type="number"
+                        min={5000}
+                        max={600000}
+                        step={5000}
+                        value={draft.subagents?.timeoutMs ?? 90000}
+                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }), timeoutMs: Number(e.target.value) }; })}
+                      />
+                    </label>
+                    <label className="field-col">
+                      <span>Result budget tokens (200 – 4000)</span>
+                      <input
+                        type="number"
+                        min={200}
+                        max={4000}
+                        step={100}
+                        value={draft.subagents?.returnBudgetTokens ?? 700}
+                        onChange={(e) => mutate((d) => { d.subagents = { ...(d.subagents ?? { enabled: false, maxConcurrent: 1, timeoutMs: 90000, maxSteps: 6, returnBudgetTokens: 700 }), returnBudgetTokens: Number(e.target.value) }; })}
+                      />
+                    </label>
+                  </div>
+                </details>
+                <div className="settings-note">Helpers run read-only and never write files or open approvals. Default concurrency 1 keeps a single local model from using parallel GPU slots.</div>
+              </div>
             </div>
           )}
 
@@ -587,8 +683,9 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
 function OnboardingModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => void }) {
   const { setOnboardingOpen } = ctrl.setters;
   const { updateSettings } = ctrl.actions;
+  const dialogRef = useDialogFocus<HTMLDivElement>(onClose);
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Welcome">
+    <div className="modal-backdrop" ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Welcome">
       <div className="modal modal-sm">
         <header className="modal-head"><h2>Welcome to Source Forge</h2><button type="button" className="icon-btn" onClick={onClose} aria-label="Close">×</button></header>
         <div className="modal-body">
@@ -608,6 +705,7 @@ function NewProjectModal({ ctrl, onClose, onCreate }: { ctrl: Controller; onClos
   const [name, setName] = useState('');
   const [template, setTemplate] = useState<string>('vanilla-web');
   const { toast } = ctrl.actions;
+  const dialogRef = useDialogFocus<HTMLDivElement>(onClose);
   const handleCreate = async () => {
     if (!name.trim()) { toast('warning', 'Enter a project name.'); return; }
     try {
@@ -618,7 +716,7 @@ function NewProjectModal({ ctrl, onClose, onCreate }: { ctrl: Controller; onClos
     }
   };
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="New project">
+    <div className="modal-backdrop" ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="New project">
       <div className="modal modal-sm">
         <header className="modal-head"><h2>New project</h2><button type="button" className="icon-btn" onClick={onClose} aria-label="Close">×</button></header>
         <div className="modal-body">
@@ -642,9 +740,10 @@ function NewProjectModal({ ctrl, onClose, onCreate }: { ctrl: Controller; onClos
 
 function ApprovalModal({ ctrl, onDismiss, onApprove, onDeny }: { ctrl: Controller; onDismiss: () => void; onApprove: () => void; onDeny: () => void }) {
   const { pendingApproval, resolvingApproval } = ctrl;
+  const dialogRef = useDialogFocus<HTMLDivElement>(onDismiss, Boolean(pendingApproval) && !resolvingApproval);
   if (!pendingApproval) return null;
   return (
-    <div className="modal-backdrop" role="alertdialog" aria-modal="true" aria-labelledby="approval-title">
+    <div className="modal-backdrop" ref={dialogRef} tabIndex={-1} role="alertdialog" aria-modal="true" aria-labelledby="approval-title">
       <div className="modal">
         <header className="modal-head">
           <h2 id="approval-title">Review and approve</h2>

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Install the Source Forge launcher for the current user.
-set -eu
+set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"

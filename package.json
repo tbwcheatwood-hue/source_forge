@@ -57,8 +57,11 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
-      "resources/**/*",
       "package.json"
+    ],
+    "extraResources": [
+      { "from": "resources/pty_bridge.py", "to": "pty_bridge.py" },
+      { "from": "resources/icon.png", "to": "icon.png" }
     ],
     "linux": {
       "target": ["deb"],

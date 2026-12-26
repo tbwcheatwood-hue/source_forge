@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, CheckCircle2, ChevronRight, CircleDot, FileDiff, GitBranch, GitCommitHorizontal, History, LoaderCircle, RefreshCw, RotateCcw, ShieldAlert, XCircle,
+  AlertTriangle, CheckCircle2, ChevronRight, CircleDot, FileDiff, GitBranch, GitCommitHorizontal, History, LoaderCircle, RefreshCw, RotateCcw, ShieldAlert, SlidersHorizontal, XCircle,
 } from 'lucide-react';
+import { computeDiff } from '../../shared/diffHunks';
 import type { ApprovalRequest, GitCommit, GitStatus, PatchRecord } from '../../shared/contracts';
-import { cleanError, patchSummary, relativeTime } from '../lib';
+import { cleanError, createLatestOnly, patchSummary, relativeTime } from '../lib';
 import type { Controller } from '../state/useController';
 import { DiffView, UnifiedDiff } from './DiffView';
 
@@ -19,8 +20,8 @@ interface ListItem {
 }
 
 export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boolean }) {
-  const { changes, gitStatus, detail, workspace, rollingBack, rollbackNotice } = ctrl;
-  const { rollbackPatch, refreshWorkspaceTree, toast } = ctrl.actions;
+  const { changes, gitStatus, detail, workspace, rollingBack, rollbackNotice, approvalRules } = ctrl;
+  const { rollbackPatch, refreshWorkspaceTree, applyHunks, updateApprovalRules, toast } = ctrl.actions;
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [fileIndex, setFileIndex] = useState(0);
   const [confirmUndo, setConfirmUndo] = useState<string | null>(null);
@@ -28,6 +29,11 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
   const [gitDiffLoading, setGitDiffLoading] = useState(false);
   const [commits, setCommits] = useState<GitCommit[]>([]);
   const [commitsLoading, setCommitsLoading] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [newDir, setNewDir] = useState('');
+  const [hunkBusy, setHunkBusy] = useState(false);
+  const [hunkDecisions, setHunkDecisions] = useState<Record<string, Record<number, 'accept' | 'reject'>>>({});
+  const commitsGate = useRef(createLatestOnly()).current;
   const api = ctrl.api;
 
   const proposals = useMemo<ApprovalRequest[]>(() => (detail?.approvals ?? []).filter((a) => a.status === 'pending'), [detail?.approvals]);
@@ -102,15 +108,17 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
   }, [selectedGitPath, workspace, api, toast, changes.length]);
 
   const loadCommits = () => {
+    const request = commitsGate.begin();
     if (!workspace || !gitStatus?.available) {
       setCommits([]);
+      setCommitsLoading(false);
       return;
     }
     setCommitsLoading(true);
     api.workspace.gitLog(workspace.id)
-      .then(setCommits)
-      .catch(() => setCommits([]))
-      .finally(() => setCommitsLoading(false));
+      .then((list) => { if (commitsGate.isCurrent(request)) setCommits(list); })
+      .catch(() => { if (commitsGate.isCurrent(request)) setCommits([]); })
+      .finally(() => { if (commitsGate.isCurrent(request)) setCommitsLoading(false); });
   };
 
   useEffect(() => {
@@ -133,6 +141,35 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
     loadCommits();
   };
 
+  const decideHunk = async (patch: PatchRecord, path: string, oldContent: string, newContent: string, hunkIndex: number, decision: 'accept' | 'reject') => {
+    const key = `${patch.id}:${path}`;
+    const totalHunks = computeDiff(oldContent, newContent).hunks.length;
+    const current = hunkDecisions[key] ?? {};
+    const nextDecisions = { ...current, [hunkIndex]: decision };
+    const all: ('accept' | 'reject')[] = [];
+    for (let i = 0; i < totalHunks; i++) all.push(nextDecisions[i] ?? 'accept');
+    setHunkDecisions((prev) => ({ ...prev, [key]: nextDecisions }));
+    setHunkBusy(true);
+    const updated = await applyHunks(patch.id, path, all);
+    setHunkBusy(false);
+    if (updated) setHunkDecisions((prev) => { const n = { ...prev }; delete n[key]; return n; });
+    loadCommits();
+  };
+
+  const toggleWriteDir = async (dir: string) => {
+    const current = approvalRules?.autoApproveWriteDirs ?? [];
+    const on = current.includes(dir);
+    await updateApprovalRules({ autoApproveWriteDirs: on ? current.filter((d) => d !== dir) : [...current, dir] });
+  };
+
+  const addWriteDir = async () => {
+    const dir = newDir.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    if (!dir || dir.includes('..') || dir.startsWith('/')) { toast('warning', 'Enter a project-relative folder such as src or tests.'); return; }
+    const current = approvalRules?.autoApproveWriteDirs ?? [];
+    if (!current.includes(dir)) await updateApprovalRules({ autoApproveWriteDirs: [...current, dir] });
+    setNewDir('');
+  };
+
   if (!workspace) {
     return (
       <div className="changes-empty">
@@ -151,8 +188,43 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
       <div className="changes-list">
         <div className="changes-list-head">
           <div><h3>Changes</h3><span className="muted small">Attributed by evidence, never guessed</span></div>
-          <button type="button" className="icon-btn small" onClick={() => void refresh()} title="Refresh changes and Git status"><RefreshCw size={14} /></button>
+          <div className="changes-head-actions">
+            <button type="button" className={`icon-btn small ${rulesOpen ? 'active' : ''}`} onClick={() => setRulesOpen((v) => !v)} title="Scoped approval rules for this project"><SlidersHorizontal size={14} /></button>
+            <button type="button" className="icon-btn small" onClick={() => void refresh()} title="Refresh changes and Git status"><RefreshCw size={14} /></button>
+          </div>
         </div>
+        {rulesOpen && (
+          <div className="rules-popover" role="region" aria-label="Scoped approval rules">
+            <div className="rules-popover-head">
+              <strong>Scoped rules</strong>
+              <button type="button" className="text-btn" onClick={() => setRulesOpen(false)}>Close</button>
+            </div>
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={Boolean(approvalRules?.autoApproveReadOnlyShell)}
+                onChange={(e) => void updateApprovalRules({ autoApproveReadOnlyShell: e.target.checked })}
+              />
+              <span>Auto-approve strictly read-only shell checks (no chaining, redirection or substitution).</span>
+            </label>
+            <div className="field-label">Auto-approve file edits in these folders</div>
+            <div className="rules-dir-list">
+              {Array.from(new Set([...(approvalRules?.autoApproveWriteDirs ?? []), 'src', 'tests', 'test', 'lib'])).map((dir) => {
+                const on = (approvalRules?.autoApproveWriteDirs ?? []).includes(dir);
+                return (
+                  <button key={dir} type="button" className={`dir-chip ${on ? 'on' : ''}`} onClick={() => void toggleWriteDir(dir)} title={on ? 'Remove rule' : 'Add rule'}>
+                    {dir}/ {on ? '✓' : '+'}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="rules-dir-add">
+              <input value={newDir} onChange={(e) => setNewDir(e.target.value)} placeholder="folder" spellCheck={false} onKeyDown={(e) => { if (e.key === 'Enter') void addWriteDir(); }} />
+              <button type="button" className="btn btn-small btn-secondary" onClick={() => void addWriteDir()}>Add</button>
+            </div>
+            <div className="settings-note">Rules are saved for this project. Writes still go through the Bridge diff preview.</div>
+          </div>
+        )}
         <div className="changes-list-scroll">
           {!hasAny && (
             <div className="changes-list-empty">
@@ -230,7 +302,7 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
                   ))}
                 </div>
                 <div className="diff-meta-line"><span>+{selectedProposal.files[Math.min(fileIndex, selectedProposal.files.length - 1)]?.added ?? 0} added</span><span>−{selectedProposal.files[Math.min(fileIndex, selectedProposal.files.length - 1)]?.removed ?? 0} removed</span></div>
-                <UnifiedDiff text={selectedProposal.files[Math.min(fileIndex, selectedProposal.files.length - 1)]?.diff ?? ''} emptyLabel="No diff was included for this file." />
+                <UnifiedDiff text={selectedProposal.files[Math.min(fileIndex, selectedProposal.files.length - 1)]?.diff ?? ''} path={selectedProposal.files[Math.min(fileIndex, selectedProposal.files.length - 1)]?.path} emptyLabel="No diff was included for this file." />
               </>
             )}
           </>
@@ -290,7 +362,17 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
                     <span><b className="add">+{f.added}</b> added</span><span><b className="del">−{f.removed}</b> removed</span>
                     <span className="mono">before {f.baseSha256 ? f.baseSha256.slice(0, 10) : 'missing'} → after {f.newSha256 ? f.newSha256.slice(0, 10) : '—'}</span>
                   </div>
-                  <DiffView oldText={f.oldContent} newText={f.newContent} />
+                  <div className="hunk-hint">Accept keeps a hunk&apos;s new lines; Reject restores the old lines for that hunk only.</div>
+                  <DiffView
+                    oldText={f.oldContent}
+                    newText={f.newContent}
+                    path={f.path}
+                    hunkActions={selectedPatch.stale ? undefined : {
+                      decisions: hunkDecisions[`${selectedPatch.id}:${f.path}`] ?? {},
+                      busy: hunkBusy || rollingBack,
+                      onDecision: (hunkIndex, decision) => void decideHunk(selectedPatch, f.path, f.oldContent, f.newContent, hunkIndex, decision),
+                    }}
+                  />
                 </>
               );
             })()}

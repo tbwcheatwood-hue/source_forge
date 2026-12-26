@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Bug, CircleStop, ExternalLink, Globe2, LoaderCircle, Monitor, Play, RefreshCw, Smartphone, Tablet, TerminalSquare, Trash2,
+  Bug, CircleStop, ExternalLink, Globe2, LoaderCircle, Monitor, Play, RefreshCw, Send, Smartphone, Tablet, TerminalSquare, Trash2, X,
 } from 'lucide-react';
 import type { PreviewSession } from '../../shared/contracts';
 import type { Controller } from '../state/useController';
+import { usePreviewSession } from '../state/liveStore';
 
 const WebviewTag = 'webview' as unknown as React.ElementType;
 
@@ -70,20 +71,21 @@ function PreviewWebview({
       src={session.url ?? 'about:blank'}
       partition={partition}
       data-ready={ready ? '1' : '0'}
-      allowpopups="false"
     />
   );
 }
 
 export function PreviewPanel({ ctrl, active }: { ctrl: Controller; active: boolean }) {
-  const { preview, previewCommands, previewCommandIndex, workspace, runningTask } = ctrl;
+  const { previewCommands, previewCommandIndex, workspace, runningTask } = ctrl;
+  const preview = usePreviewSession(workspace?.id ?? null);
   const { setPreviewCommandIndex } = ctrl.setters;
-  const { runProject, stopPreview, toast } = ctrl.actions;
+  const { runProject, stopPreview, toast, queueAgentPrompt } = ctrl.actions;
   const [viewport, setViewport] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [showConsole, setShowConsole] = useState(false);
   const [consoleLines, setConsoleLines] = useState<ConsoleLine[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [dismissedErrorKey, setDismissedErrorKey] = useState<string | null>(null);
   const webviewRef = useRef<HTMLElement | null>(null);
   const consoleId = useRef(0);
 
@@ -112,6 +114,27 @@ export function PreviewPanel({ ctrl, active }: { ctrl: Controller; active: boole
 
   const handleConsole = (line: Omit<ConsoleLine, 'id'>) => {
     setConsoleLines((prev) => [...prev.slice(-199), { ...line, id: ++consoleId.current }]);
+  };
+
+  const errorLines = consoleLines.filter((l) => l.level >= 3);
+  const latestError = errorLines[errorLines.length - 1] ?? null;
+  const errorKey = latestError ? `console:${latestError.id}` : loadError ? `load:${loadError}` : null;
+  const showSendPill = Boolean(errorKey) && dismissedErrorKey !== errorKey;
+
+  const sendErrorToAgent = () => {
+    const url = preview?.url ?? 'the preview';
+    const parts: string[] = [`The preview at ${url} reported a runtime error.`];
+    if (loadError) parts.push(`Load error: ${loadError}`);
+    if (errorLines.length) {
+      parts.push('Recent console errors:');
+      for (const line of errorLines.slice(-5)) {
+        parts.push(`- ${line.message}${line.source ? ` (${line.source.split('/').pop()}:${line.line})` : ''}`);
+      }
+    }
+    parts.push('Inspect the relevant files, diagnose the root cause, and fix it.');
+    queueAgentPrompt(parts.join('\n'), 'preview');
+    setDismissedErrorKey(errorKey);
+    toast('info', 'Error sent to the conversation composer.');
   };
 
   const clearConsole = () => setConsoleLines([]);
@@ -145,6 +168,14 @@ export function PreviewPanel({ ctrl, active }: { ctrl: Controller; active: boole
           )}
         </div>
         <div className="preview-toolbar-right">
+          {showSendPill && (
+            <span className="send-agent-wrap">
+              <button type="button" className="send-agent-pill" onClick={sendErrorToAgent} title="Queue this preview error as a prompt in the conversation composer">
+                <Send size={13} /> Send to agent
+              </button>
+              <button type="button" className="pill-dismiss" onClick={() => setDismissedErrorKey(errorKey)} title="Dismiss"><X size={12} /></button>
+            </span>
+          )}
           {webRunning && (
             <>
               <div className="viewport-group" role="group" aria-label="Preview viewport">

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Open the Source Forge desktop app.
-set -u
+set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="${HOME}/.local/bin:${HOME}/.local/opt/node-v26.15.1-linux-x64/bin:${PATH}"
@@ -22,12 +22,22 @@ done
 
 mkdir -p "$LOG_DIR"
 
+desktop_exec_quote() {
+    local value="$1"
+    local escaped
+    escaped="$(printf '%s' "$value" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/`/\\`/g' -e 's/\$/\\$/g' -e 's/%/%%/g')"
+    printf '"%s"' "$escaped"
+}
+
 install_shortcut() {
     local apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
     local desktop_dir
     desktop_dir="$(xdg-user-dir DESKTOP 2>/dev/null || printf '%s' "$HOME/Desktop")"
     local launcher="$apps/source-forge.desktop"
     local tmp
+    local exec_line icon_value
+    exec_line="$(desktop_exec_quote "$REPO/desktop-launch.sh")"
+    icon_value="$(printf '%s' "$ICON" | sed -e 's/\\/\\\\/g')"
     mkdir -p "$apps" "$desktop_dir"
     tmp="$(mktemp)"
     cat >"$tmp" <<EOF
@@ -37,8 +47,8 @@ Type=Application
 Name=Source Forge
 GenericName=AI App Builder
 Comment=Start Source Forge, the local AI-native app builder
-Exec=$REPO/desktop-launch.sh
-Icon=$ICON
+Exec=$exec_line
+Icon=$icon_value
 Terminal=false
 Categories=Development;
 StartupNotify=true

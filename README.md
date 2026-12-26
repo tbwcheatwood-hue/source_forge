@@ -71,7 +71,7 @@ Use Ask, Plan, or Build mode. Build mode proposes a real change, shows the exact
 
 ## Screenshots
 
-Screenshots are placeholders until real screenshots exist.
+Screenshots are valid placeholder images until real screenshots exist. Replace the files in `docs/images/` with live captures of the installed app.
 
 | Section | Image |
 | --- | --- |
@@ -209,7 +209,7 @@ The live acceptance test `tests/e2e-live.ts` passes 4 tests against a real LM St
 
 The following are not finished yet:
 
-- Real screenshots in `docs/images/`
+- Real screenshots (the files in `docs/images/` are valid placeholder images, not live captures)
 - A packaged user-local install path beyond the working launcher and `.desktop` entry
 
 Until those are done, this is a buildable local shell with real backend contracts, not a packaged release.

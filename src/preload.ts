@@ -36,6 +36,8 @@ const api: SourceForgeApi = {
     gitDiff: (workspaceId, path) => invoke('workspace:gitDiff', workspaceId, path),
     gitLog: (workspaceId) => invoke('workspace:gitLog', workspaceId),
     previewCommands: (workspaceId) => invoke('workspace:previewCommands', workspaceId),
+    approvalRules: (workspaceId) => invoke('workspace:approvalRules', workspaceId),
+    updateApprovalRules: (workspaceId, patch) => invoke('workspace:updateApprovalRules', workspaceId, patch),
   },
   files: {
     read: (workspaceId, path) => invoke('files:read', workspaceId, path),
@@ -57,10 +59,13 @@ const api: SourceForgeApi = {
     resolveApproval: (input) => invoke('tasks:resolveApproval', input),
     reconcile: (taskId, action) => invoke('tasks:reconcile', taskId, action),
     remove: (taskId) => invoke('tasks:remove', taskId),
+    compact: (taskId) => invoke('tasks:compact', taskId),
+    rewind: (taskId, turnId) => invoke('tasks:rewind', taskId, turnId),
   },
   changes: {
     list: (workspaceId) => invoke('changes:list', workspaceId),
     rollback: (patchId) => invoke('changes:rollback', patchId),
+    applyHunks: (input) => invoke('changes:applyHunks', input),
   },
   terminal: {
     create: (input) => invoke('terminal:create', input),

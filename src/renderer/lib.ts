@@ -1,5 +1,14 @@
 import type { ApprovalRequest, ModelCapabilities, PatchRecord, TaskDetail, TaskSummary, ToolReceipt } from '../shared/contracts';
 
+/** Guards async responses so only the most recent request may update state. */
+export function createLatestOnly(): { begin: () => number; isCurrent: (token: number) => boolean } {
+  let current = 0;
+  return {
+    begin: () => ++current,
+    isCurrent: (token: number) => token === current,
+  };
+}
+
 export function cleanError(err: unknown): string {
   let message = err instanceof Error ? err.message : String(err);
   message = message.replace(/^Error invoking remote method '[^']+':\s*/i, '').replace(/^(Error|Uncaught Error):\s*/i, '');
@@ -52,6 +61,7 @@ export function toolTitle(toolName: string): string {
     update_plan: 'Updated task plan',
     write_file: 'Updated file',
     run_check: 'Ran project check',
+    run_subagent: 'Ran read-only helper',
   };
   return map[toolName] ?? toolName;
 }
@@ -61,16 +71,16 @@ export function modeLabel(mode: TaskSummary['mode']): string {
 }
 
 export function capIsToolReady(cap: ModelCapabilities | null | undefined): boolean {
-  return Boolean(cap && cap.checked && cap.completionOk && cap.toolCallOk && cap.toolRoundTripOk);
-}
-
-export function capIsChatReady(cap: ModelCapabilities | null | undefined): boolean {
-  return Boolean(cap && cap.checked && cap.completionOk);
+  return Boolean(
+    cap && cap.checked && cap.completionOk && cap.toolCallOk && cap.toolRoundTripOk
+    && cap.buildToolsetOk !== false && cap.streamedToolCallOk !== false,
+  );
 }
 
 export function capLabel(cap: ModelCapabilities | null | undefined): string {
   if (!cap || !cap.checked) return 'Not tested';
-  if (capIsToolReady(cap)) return 'Tools verified';
+  if (capIsToolReady(cap)) return 'Build verified';
+  if (cap.completionOk && cap.toolCallOk && cap.toolRoundTripOk) return 'Tools verified · Build blocked';
   if (cap.completionOk) return 'Chat only';
   return 'Probe failed';
 }
@@ -118,11 +128,6 @@ export function evidenceChecklist(detail: TaskDetail | null): EvidenceChecklistI
     }
   }
   return items;
-}
-
-export function summarizeChecks(detail: TaskDetail | null): { passed: number; total: number; lastExit: number | null } {
-  const checks = (detail?.receipts ?? []).filter((r) => r.toolName === 'run_check' && ['ok', 'error'].includes(r.status) && r.exitCode !== null);
-  return { passed: checks.filter((r) => r.exitCode === 0).length, total: checks.length, lastExit: checks.length ? checks[checks.length - 1].exitCode : null };
 }
 
 export function patchSummary(patch: Pick<PatchRecord, 'files'>): { added: number; removed: number } {
