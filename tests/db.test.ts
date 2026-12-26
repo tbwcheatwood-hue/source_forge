@@ -15,7 +15,7 @@ function tempDir(t: { after: (fn: () => void) => void }): string {
 }
 
 describe('Store WAL and migrations', { concurrency: 1 }, () => {
-  it('enables WAL mode and reports schema version 4', (t) => {
+  it('enables WAL mode and reports schema version 5', (t) => {
     const dir = tempDir(t);
     const file = join(dir, 'forge.db');
     const store = new Store(file);
@@ -27,7 +27,7 @@ describe('Store WAL and migrations', { concurrency: 1 }, () => {
       const mode = raw.prepare('PRAGMA journal_mode;').get() as { journal_mode: string };
       const version = raw.prepare('PRAGMA user_version;').get() as { user_version: number };
       assert.strictEqual(String(mode.journal_mode).toLowerCase(), 'wal');
-      assert.strictEqual(Number(version.user_version), 4);
+      assert.strictEqual(Number(version.user_version), 5);
       const indexes = new Set((raw.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[]).map((r) => r.name));
       assert.ok(indexes.has('idx_checkpoints_task'), 'checkpoints(task_id) index exists');
       assert.ok(indexes.has('idx_patches_task'), 'patches(task_id, seq) index exists');

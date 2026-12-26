@@ -37,6 +37,9 @@ const api: SourceForgeApi = {
     gitDiff: (workspaceId, path) => invoke('workspace:gitDiff', workspaceId, path),
     gitLog: (workspaceId) => invoke('workspace:gitLog', workspaceId),
     previewCommands: (workspaceId) => invoke('workspace:previewCommands', workspaceId),
+    mcpConfig: (workspaceId) => invoke('workspace:mcpConfig', workspaceId),
+    trustMcp: (workspaceId) => invoke('workspace:trustMcp', workspaceId),
+    skills: (workspaceId) => invoke('workspace:skills', workspaceId),
     approvalRules: (workspaceId) => invoke('workspace:approvalRules', workspaceId),
     updateApprovalRules: (workspaceId, patch) => invoke('workspace:updateApprovalRules', workspaceId, patch),
   },
@@ -49,6 +52,8 @@ const api: SourceForgeApi = {
     search: (workspaceId, query) => invoke('files:search', workspaceId, query),
     symbols: (workspaceId, query) => invoke('files:symbols', workspaceId, query),
     attach: (workspaceId, path) => invoke('files:attach', workspaceId, path),
+    locked: (workspaceId) => invoke('files:locked', workspaceId),
+    setLocked: (workspaceId, path, locked) => invoke('files:setLocked', workspaceId, path, locked),
   },
   tasks: {
     list: (workspaceId) => invoke('tasks:list', workspaceId),
@@ -61,7 +66,8 @@ const api: SourceForgeApi = {
     reconcile: (taskId, action) => invoke('tasks:reconcile', taskId, action),
     remove: (taskId) => invoke('tasks:remove', taskId),
     compact: (taskId) => invoke('tasks:compact', taskId),
-    rewind: (taskId, turnId) => invoke('tasks:rewind', taskId, turnId),
+    setAgentMode: (taskId, mode) => invoke('tasks:setAgentMode', taskId, mode),
+    rewind: (taskId, turnId, scope) => invoke('tasks:rewind', taskId, turnId, scope),
   },
   changes: {
     list: (workspaceId) => invoke('changes:list', workspaceId),

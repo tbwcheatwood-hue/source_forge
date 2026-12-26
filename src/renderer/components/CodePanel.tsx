@@ -7,7 +7,7 @@ import cssWorker from 'monaco-editor/esm/vs/language/css/css.worker?worker';
 import htmlWorker from 'monaco-editor/esm/vs/language/html/html.worker?worker';
 import tsWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker?worker';
 import {
-  AlertTriangle, ChevronRight, Code2, FileCode2, FileText, FolderOpen, LoaderCircle, PanelRightOpen, RefreshCw, Save, Search, X,
+  AlertTriangle, ChevronRight, Code2, FileCode2, FileText, FolderOpen, LoaderCircle, Lock, LockOpen, PanelRightOpen, RefreshCw, Save, Search, X,
 } from 'lucide-react';
 import type { Controller } from '../state/useController';
 import { usePreviewSession } from '../state/liveStore';
@@ -91,9 +91,9 @@ monaco.languages.json.jsonDefaults.setDiagnosticsOptions({ validate: true, allow
 const WebviewTag = 'webview' as unknown as React.ElementType;
 
 export function CodePanel({ ctrl, active, theme }: { ctrl: Controller; active: boolean; theme: 'dark' | 'light' | 'system' }) {
-  const { openTabs, activeFile, pendingReveal, workspace, tree } = ctrl;
+  const { openTabs, activeFile, pendingReveal, workspace, tree, lockedFiles } = ctrl;
   const preview = usePreviewSession(workspace?.id ?? null);
-  const { saveFile, closeTab, updateBuffer, openFile, reloadTab } = ctrl.actions;
+  const { saveFile, closeTab, updateBuffer, openFile, reloadTab, toggleLock } = ctrl.actions;
   const { setActiveFile, setPendingReveal } = ctrl.setters;
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
@@ -189,6 +189,14 @@ export function CodePanel({ ctrl, active, theme }: { ctrl: Controller; active: b
           <button type="button" className="icon-btn small" onClick={() => runAction('editor.action.revealDefinition')} disabled={!activeTab} title="Go to definition (F12)"><ChevronRight size={16} /></button>
           <button type="button" className="icon-btn small" onClick={() => runAction('editor.action.startFindReplaceAction')} disabled={!activeTab} title="Replace (Ctrl+H)"><RefreshCw size={14} /></button>
           <button type="button" className="icon-btn small" onClick={() => void saveFile()} disabled={!activeTab?.dirty} title="Save (Ctrl+S)"><Save size={15} /></button>
+          <button
+            type="button"
+            className={`icon-btn small ${activeTab && lockedFiles.includes(activeTab.path) ? 'active' : ''}`}
+            onClick={() => activeTab && void toggleLock(activeTab.path)}
+            disabled={!activeTab}
+            title={activeTab ? (lockedFiles.includes(activeTab.path) ? 'Locked: agent edits are blocked. Click to unlock.' : 'Lock this file against agent edits') : 'Open a file to lock it'}
+            aria-label={activeTab && lockedFiles.includes(activeTab.path) ? 'Unlock file' : 'Lock file'}
+          >{activeTab && lockedFiles.includes(activeTab.path) ? <Lock size={14} /> : <LockOpen size={14} />}</button>
           <button type="button" className={`icon-btn small ${split ? 'active' : ''}`} onClick={() => setSplit((v) => !v)} disabled={!splitAvailable} title={splitAvailable ? 'Toggle live preview beside the code' : 'Run a web preview to use split view'}><PanelRightOpen size={16} /></button>
         </div>
       </div>
@@ -262,6 +270,7 @@ export function CodePanel({ ctrl, active, theme }: { ctrl: Controller; active: b
           {activeTab && <span>Ln {cursor.line}, Col {cursor.column}</span>}
           {activeTab && <span className="mono muted">{activeTab.baseSha ? `sha256 ${activeTab.baseSha.slice(0, 10)}` : 'new file'}</span>}
           {activeTab?.dirty && <span className="unsaved-tag">Unsaved</span>}
+          {activeTab && lockedFiles.includes(activeTab.path) && <span className="mini-tag locked"><Lock size={10} /> Locked</span>}
         </div>
         <div className="editor-status-right">
           <span className={`diag-chip ${diagnostics > 0 ? 'has' : ''}`} title="Diagnostics reported by the built-in TypeScript/JavaScript/JSON language services. Python and Rust show syntax highlighting only.">

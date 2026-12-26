@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
-  AppSettings, ApprovalRules, Attachment, Bootstrap, BridgeStatus, FileContent, GitStatus, MemoryEntry, ModelCapabilities,
-  PatchRecord, PreviewCommand, ProviderKind, RewindResult, RollbackResult, TaskDetail, TaskMode, TaskSummary, ToolchainInfo, TreeEntry, Workspace, SourceForgeApi,
+  AgentMode, AppSettings, ApprovalRules, Attachment, Bootstrap, BridgeStatus, FileContent, GitStatus, MemoryEntry, ModelCapabilities,
+  PatchRecord, PickedElement, PreviewCommand, ProviderKind, RewindResult, RewindScope, RollbackResult, TaskDetail, TaskMode, TaskSummary, ToolchainInfo, TreeEntry, Workspace, SourceForgeApi,
 } from '../../shared/contracts';
 import { DEFAULT_SETTINGS } from '../../shared/defaults';
 import { estimateTokens } from '../../shared/tokens';
@@ -79,6 +79,9 @@ export function useController() {
   const [rollbackNotice, setRollbackNotice] = useState<RollbackResult | null>(null);
   const [rollingBack, setRollingBack] = useState(false);
   const [approvalRules, setApprovalRules] = useState<ApprovalRules | null>(null);
+  const [lockedFiles, setLockedFiles] = useState<string[]>([]);
+  const [agentMode, setAgentModeState] = useState<AgentMode>('act');
+  const [pickedElement, setPickedElement] = useState<PickedElement | null>(null);
 
   const [pendingApproval, setPendingApproval] = useState<TaskDetail['approvals'][number] | null>(null);
   const [resolvingApproval, setResolvingApproval] = useState(false);
@@ -130,6 +133,7 @@ export function useController() {
     activeTaskRef.current = d.task.id;
     setActiveTaskId(d.task.id);
     setDetail(d);
+    setAgentModeState(d.task.agentMode === 'plan' ? 'plan' : 'act');
     setTasks((prev) => upsertTask(prev, d.task));
     const open = d.approvals.find((a) => a.status === 'pending');
     if (open) setPendingApproval(open);
@@ -210,6 +214,9 @@ export function useController() {
     setPendingReveal(null);
     setPendingApproval(null);
     setRollbackNotice(null);
+    setLockedFiles([]);
+    setPickedElement(null);
+    setAgentModeState('act');
     setTree([]);
     setGitStatus(null);
     setChanges([]);
@@ -220,10 +227,10 @@ export function useController() {
     setActiveTaskId(null);
     activeTaskRef.current = null;
     try {
-      const [nextTree, nextGit, nextChanges, nextTasks, nextPreview, nextCommands, nextBridge, nextMemory, nextRules] = await Promise.all([
+      const [nextTree, nextGit, nextChanges, nextTasks, nextPreview, nextCommands, nextBridge, nextMemory, nextRules, nextLocked] = await Promise.all([
         api.workspace.tree(ws.id), api.workspace.gitStatus(ws.id), api.changes.list(ws.id), api.tasks.list(ws.id),
         api.runner.status(ws.id), api.workspace.previewCommands(ws.id), api.bridge.status(ws.id), api.memory.list(ws.id),
-        api.workspace.approvalRules(ws.id),
+        api.workspace.approvalRules(ws.id), api.files.locked(ws.id),
       ]);
       if (!workspaceGate.isCurrent(currentToken) || activeWsRef.current?.id !== ws.id) return;
       setTree(nextTree);
@@ -235,6 +242,7 @@ export function useController() {
       setBridge(nextBridge);
       setMemory(nextMemory);
       setApprovalRules(nextRules);
+      setLockedFiles(nextLocked);
       if (nextTasks.length) {
         const latest = nextTasks.find((t) => t.state === 'waiting_for_approval' || t.state === 'outcome_unknown') ?? nextTasks[0];
         await loadTask(latest.id);
@@ -436,12 +444,13 @@ export function useController() {
     setDetail(null);
   }, [taskGate]);
 
-  const sendTask = useCallback(async (goal: string, mode: TaskMode, attachments: Attachment[]) => {
+  const sendTask = useCallback(async (goal: string, mode: TaskMode, attachments: Attachment[], modeAgent?: AgentMode) => {
     const ws = activeWsRef.current;
     if (!ws) throw new Error('Open a project first.');
     suppressAutoSelectRef.current = false;
     const token = taskGate.begin();
-    const result = await api.tasks.send({ taskId: activeTaskRef.current ?? undefined, workspaceId: ws.id, goal, mode, attachments });
+    const sendAgentMode: AgentMode = modeAgent === 'plan' ? 'plan' : modeAgent === 'act' ? 'act' : agentMode;
+    const result = await api.tasks.send({ taskId: activeTaskRef.current ?? undefined, workspaceId: ws.id, goal, mode, agentMode: sendAgentMode, attachments });
     if (activeWsRef.current?.id !== ws.id) return;
     if (!taskGate.isCurrent(token)) {
       setTasks((prev) => upsertTask(prev, result.task));
@@ -450,10 +459,40 @@ export function useController() {
     activeTaskRef.current = result.task.id;
     setActiveTaskId(result.task.id);
     setTasks((prev) => upsertTask(prev, result.task));
+    setAgentModeState(result.task.agentMode === 'plan' ? 'plan' : 'act');
     const d = await api.tasks.get(result.task.id);
     if (!taskGate.isCurrent(token) || activeWsRef.current?.id !== ws.id || d.task.workspaceId !== ws.id) return;
     setDetail(d);
-  }, [api, taskGate]);
+  }, [agentMode, api, taskGate]);
+
+  const setAgentMode = useCallback(async (mode: AgentMode): Promise<void> => {
+    const next: AgentMode = mode === 'plan' ? 'plan' : 'act';
+    const previous = agentMode;
+    setAgentModeState(next);
+    const id = activeTaskRef.current;
+    if (!id) return;
+    try {
+      const task = await api.tasks.setAgentMode(id, next);
+      setTasks((prev) => upsertTask(prev, task));
+      setDetail((prev) => (prev && prev.task.id === task.id ? { ...prev, task } : prev));
+    } catch (err) {
+      setAgentModeState(previous);
+      toast('error', cleanError(err));
+    }
+  }, [agentMode, api, toast]);
+
+  const toggleLock = useCallback(async (path: string): Promise<void> => {
+    const ws = activeWsRef.current;
+    if (!ws) return;
+    try {
+      const locked = !lockedFiles.includes(path);
+      const next = await api.files.setLocked(ws.id, path, locked);
+      setLockedFiles(next);
+      toast(locked ? 'info' : 'info', locked ? `Locked ${path}. Agent edits are blocked.` : `Unlocked ${path}.`);
+    } catch (err) {
+      toast('error', cleanError(err));
+    }
+  }, [api, lockedFiles, toast]);
 
   const pauseTask = useCallback(async () => {
     const id = activeTaskRef.current;
@@ -522,20 +561,22 @@ export function useController() {
     }
   }, [api, toast]);
 
-  const rewindTask = useCallback(async (turnId: string): Promise<RewindResult | null> => {
+  const rewindTask = useCallback(async (turnId: string, scope: RewindScope = 'both'): Promise<RewindResult | null> => {
     const id = activeTaskRef.current;
     if (!id) return null;
     try {
-      const result = await api.tasks.rewind(id, turnId);
+      const result = await api.tasks.rewind(id, turnId, scope);
       if (result.detail) {
         setDetail(result.detail);
         setTasks((prev) => upsertTask(prev, result.detail!.task));
       }
       const ws = activeWsRef.current;
       if (ws) {
-        await refreshTreeAndGit(ws);
-        await refreshChanges();
-        await refreshOpenTabsFromDisk(result.files.map((f) => f.path));
+        if (scope !== 'chat') {
+          await refreshTreeAndGit(ws);
+          await refreshChanges();
+          await refreshOpenTabsFromDisk(result.files.map((f) => f.path));
+        }
       }
       toast(result.ok ? 'success' : 'error', result.message);
       return result;
@@ -901,10 +942,11 @@ export function useController() {
     providerStatuses, models, caps, providerBusy, probeRunning, toolchains, appVersion, dataDir, tab, openTabs, activeFile, pendingReveal,
     previewCommands, previewCommandIndex, rollbackNotice, rollingBack, pendingApproval, resolvingApproval, toasts, busy,
     settingsOpen, settingsTab, onboardingOpen, newProjectOpen, paletteOpen, approvalRules, queuedPrompt,
+    lockedFiles, agentMode, pickedElement,
     currentProvider, currentModel, currentCap, contextUsage, runningTask, hasPendingApproval,
     setters: {
       setTab, setActiveFile, setSettingsOpen: _setSettingsOpen, setSettingsTab, setOnboardingOpen: _setOnboardingOpen, setNewProjectOpen: _setNewProjectOpen, setPaletteOpen: _setPaletteOpen, setPendingReveal, setPreviewCommandIndex: choosePreviewCommand,
-      setPendingApproval, setRollbackNotice,
+      setPendingApproval, setRollbackNotice, setPickedElement,
     },
     actions: {
       toast, dismissToast, openProject, openWorkspaceByPath, createProject, closeProject, refreshWorkspaceTree, updateSettings, selectModel, setProvider,
@@ -912,6 +954,7 @@ export function useController() {
       resolveApproval, runProject, stopPreview, stopActive, openFile, updateBuffer, saveFile, reloadTab, closeTab, createEntry, renameEntry, deleteEntry,
       attachActiveFile, attachImage, rollbackPatch, retryBridge, addMemory, updateMemory, removeMemory, finishOnboarding,
       compactTask, rewindTask, applyHunks, updateApprovalRules, queueAgentPrompt, clearQueuedPrompt,
+      setAgentMode, toggleLock,
     },
   };
 }

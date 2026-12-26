@@ -273,3 +273,9 @@
 .run-no-match { font-size: 11px; color: var(--muted); margin-top: 6px; }
 .run-empty { padding: 18px; text-align: center; color: var(--text-2); }
 
+
+/* Crosshair element picker in the preview address bar */
+.picker-btn { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 20px; margin-left: 4px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); cursor: pointer; }
+.picker-btn:hover:not(:disabled) { color: var(--text); background: var(--bg-hover); }
+.picker-btn.active { color: var(--accent-2); background: var(--accent-soft); border-color: var(--accent-soft); }
+.picker-btn:disabled { opacity: .4; cursor: not-allowed; }

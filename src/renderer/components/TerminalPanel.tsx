@@ -288,7 +288,7 @@ export function TerminalPanel({ ctrl, active, theme = 'dark' }: { ctrl: Controll
                 setDismissedFailureId(shellFailure.id);
                 toast('info', 'Terminal failure sent to the conversation composer.');
               }}
-            ><Send size={13} /> Send to agent</button>
+            ><Send size={13} /> Fix in chat</button>
             <button type="button" className="pill-dismiss" onClick={() => setDismissedFailureId(shellFailure.id)} title="Dismiss"><X size={12} /></button>
           </span>
         )}

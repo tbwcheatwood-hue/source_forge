@@ -2,6 +2,8 @@
 
 export type ProviderKind = 'lmstudio' | 'temuborg';
 export type TaskMode = 'ask' | 'plan' | 'build';
+export type AgentMode = 'plan' | 'act';
+export type RewindScope = 'files' | 'chat' | 'both';
 export type ThemeMode = 'dark' | 'light' | 'system';
 export type ProjectTemplate = 'empty' | 'vanilla-web' | 'python-cli' | 'node-cli' | 'rust-cli';
 
@@ -134,6 +136,7 @@ export interface ProjectConfigSummary {
   lintCommand: string | null;
   ignorePaths: string[];
   approvalPresets: ApprovalRules;
+  hasMcpJson?: boolean;
   subagents?: {
     enabled?: boolean;
     maxConcurrent?: number;
@@ -290,6 +293,8 @@ export interface TaskSummary {
   openApprovals: number;
   turnId: string | null;
   turnStartIndex: number | null;
+  /** Hard Plan/Act switch for tool availability. Defaults to 'act'. */
+  agentMode?: AgentMode;
 }
 
 export interface ChatMessage {
@@ -375,7 +380,56 @@ export interface TurnCheckpoint {
   files: TurnCheckpointFile[];
   /** True when the snapshot hit the file-count cap and does not describe the whole tree. */
   truncated?: boolean;
+  /** Commit hash in the isolated shadow Git repository, when Git was available. */
+  shadowCommit?: string | null;
   createdAt: string;
+}
+
+export interface ShadowCheckpoint {
+  id: string;
+  conversationId: string;
+  turnId: string;
+  workspaceId: string;
+  commitHash: string;
+  createdAt: string;
+}
+
+export interface PickedElement {
+  selector: string;
+  tag: string;
+  component: string | null;
+  sourceFile: string | null;
+  line: number | null;
+  rect: { x: number; y: number; width: number; height: number };
+  outerHtml: string;
+}
+
+export interface McpServerConfig {
+  name: string;
+  type: 'stdio' | 'http' | 'sse';
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headers?: Record<string, string>;
+}
+
+export interface McpWorkspaceConfig {
+  servers: McpServerConfig[];
+  source: 'workspace' | 'global';
+  hasWorkspaceConfig: boolean;
+  configHash: string;
+  needsTrust: boolean;
+  trusted: boolean;
+}
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  context: 'inline' | 'fork';
+  allowedTools: string[];
+  argumentHint: string;
+  source: 'workspace' | 'user';
 }
 
 export interface PatchFile {
@@ -422,6 +476,7 @@ export interface RewindResult {
   message: string;
   files: { path: string; action: 'restored' | 'removed' | 'unchanged' | 'failed' }[];
   detail: TaskDetail | null;
+  scope?: RewindScope;
 }
 
 export interface SendTaskInput {
@@ -429,6 +484,7 @@ export interface SendTaskInput {
   workspaceId: string;
   goal: string;
   mode: TaskMode;
+  agentMode?: AgentMode;
   attachments?: Attachment[];
 }
 
@@ -638,6 +694,9 @@ export interface SourceForgeApi {
     gitDiff(workspaceId: string, path?: string): Promise<string>;
     gitLog(workspaceId: string): Promise<GitCommit[]>;
     previewCommands(workspaceId: string): Promise<PreviewCommand[]>;
+    mcpConfig(workspaceId: string): Promise<McpWorkspaceConfig>;
+    trustMcp(workspaceId: string): Promise<McpWorkspaceConfig>;
+    skills(workspaceId: string): Promise<SkillSummary[]>;
     approvalRules(workspaceId: string): Promise<ApprovalRules>;
     updateApprovalRules(workspaceId: string, patch: Partial<ApprovalRules>): Promise<ApprovalRules>;
   };
@@ -650,6 +709,8 @@ export interface SourceForgeApi {
     search(workspaceId: string, query: string): Promise<SearchResult[]>;
     symbols(workspaceId: string, query: string): Promise<SymbolResult[]>;
     attach(workspaceId: string, path: string): Promise<Attachment>;
+    locked(workspaceId: string): Promise<string[]>;
+    setLocked(workspaceId: string, path: string, locked: boolean): Promise<string[]>;
   };
   tasks: {
     list(workspaceId?: string): Promise<TaskSummary[]>;
@@ -662,7 +723,8 @@ export interface SourceForgeApi {
     reconcile(taskId: string, action: 'continue' | 'cancel'): Promise<TaskDetail>;
     remove(taskId: string): Promise<void>;
     compact(taskId: string): Promise<TaskDetail>;
-    rewind(taskId: string, turnId: string): Promise<RewindResult>;
+    setAgentMode(taskId: string, mode: AgentMode): Promise<TaskSummary>;
+    rewind(taskId: string, turnId: string, scope?: RewindScope): Promise<RewindResult>;
   };
   changes: {
     list(workspaceId: string): Promise<PatchRecord[]>;

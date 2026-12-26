@@ -1,50 +1,26 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage } from 'electron';
-import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { homedir } from 'node:os';
-import { promisify } from 'node:util';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import type {
-  AppEvent, AppSettings, ApprovalRules, Attachment, Bootstrap, MemoryEntry, PreviewSession, ProviderConfig, ProviderKind, RewindResult, SourceForgeApi,
-  TaskMode, ToolchainInfo, Workspace,
+  AppEvent, AgentMode, Attachment, MemoryEntry, ProviderKind, RewindScope, TaskMode,
 } from '../shared/contracts';
-import { isLoopbackUrl } from '../shared/defaults';
-import { decodeSettingsFromStorage, defaultSettings, deepMerge, encodeSettingsForStorage, isRecord, sanitizeSettings } from './services/settings';
-import { Store } from './db';
-import { AgentService } from './services/agent';
-import { createProject, GitService, WorkspaceService } from './services/files';
-import { recoverTurnCheckpointJournals } from './services/checkpoints';
-import { BridgeManager } from './services/mcp';
-import { detectPreviewCommands, ProcessRunner, TerminalManager } from './services/processes';
-import { ProviderService } from './services/providers';
-import { parseApprovalDecision, parseHunkDecisions, parseMemoryKind } from './services/ipcInput';
-import { defaultApprovalRules, summarizeProjectConfig } from './services/projectConfig';
-import { clamp, createSerialQueue, dataDir, defaultProjectsDir, isDirectory, newId, nowIso, redactSecrets, resolveHomePath, safePathEnv, sha256 } from './util';
-
-const execFileAsync = promisify(execFile);
+import { CoreRuntime } from '../core/runtime';
+import { isRecord, sanitizeSettings } from '../core/settings';
+import { parseApprovalDecision, parseHunkDecisions, parseMemoryKind } from '../core/ipcInput';
+import { defaultProjectsDir, clamp, dataDir, redactSecrets } from '../core/util';
 
 let mainWindow: BrowserWindow | null = null;
-let store: Store;
-let providers: ProviderService;
-let bridge: BridgeManager;
-let files: WorkspaceService;
-let git: GitService;
-let agents: AgentService;
-let terminals: TerminalManager;
-let runner: ProcessRunner;
-let settings: AppSettings;
+let runtime: CoreRuntime;
 let helperPath = '';
 let iconPath = '';
-let toolchainsPromise: Promise<ToolchainInfo[]> | null = null;
-const bridgeAttempts = new Map<string, number>();
-const HEALTH_BASE_MS = 25_000;
-const HEALTH_MAX_MS = 120_000;
 let healthTimer: NodeJS.Timeout | null = null;
-let healthDelayMs = HEALTH_BASE_MS;
+let healthDelayMs = 25_000;
+let shuttingDown = false;
 let quitCleanupStarted = false;
 let quitComplete = false;
-let shuttingDown = false;
 
+const HEALTH_BASE_MS = 25_000;
+const HEALTH_MAX_MS = 120_000;
 
 function encryptSecret(value: string): string {
   if (!value) return '';
@@ -63,24 +39,6 @@ function decryptSecret(value: string): string {
   }
 }
 
-
-
-function redactSettings(input: AppSettings): AppSettings {
-  const clone = JSON.parse(JSON.stringify(input)) as AppSettings;
-  for (const kind of ['lmstudio', 'temuborg'] as const) {
-    clone.providers[kind].apiKey = clone.providers[kind].apiKey ? '***' : '';
-  }
-  return clone;
-}
-
-function loadSettings(): AppSettings {
-  return decodeSettingsFromStorage(store.getMeta('settings'), decryptSecret) ?? defaultSettings();
-}
-
-function saveSettings(): void {
-  store.setMeta('settings', encodeSettingsForStorage(settings, encryptSecret));
-}
-
 function emit(event: AppEvent): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     try {
@@ -91,155 +49,15 @@ function emit(event: AppEvent): void {
   }
 }
 
-function activeWorkspace(): Workspace | null {
-  const id = store.getMeta('activeWorkspaceId');
-  if (!id) return null;
-  const ws = store.getWorkspace(id);
-  if (!ws || !isDirectory(ws.path)) {
-    store.setMeta('activeWorkspaceId', null);
-    return null;
-  }
-  return ws;
-}
-
-function getWorkspace(id: string | undefined | null): Workspace | null {
-  if (!id) return null;
-  return store.getWorkspace(id);
-}
-
-function requireWorkspace(id: string): Workspace {
-  const ws = getWorkspace(id);
-  if (!ws) throw new Error('Project not found. Reopen it from Recent projects.');
-  if (!isDirectory(ws.path)) throw new Error(`Project folder no longer exists: ${ws.path}`);
-  return ws;
-}
-
-async function connectBridge(workspaceId: string): Promise<ReturnType<BridgeManager['getStatus']>> {
-  const attempt = (bridgeAttempts.get(workspaceId) ?? 0) + 1;
-  bridgeAttempts.set(workspaceId, attempt);
-  const status = await bridge.reconnect(workspaceId);
-  return bridge.getStatus(workspaceId);
-}
-
-const serializeWorkspaceOp = createSerialQueue();
-
-function openWorkspace(rawPath: string): Promise<Workspace> {
-  return serializeWorkspaceOp(() => openWorkspaceNow(rawPath));
-}
-
-async function openWorkspaceNow(rawPath: string): Promise<Workspace> {
-  const path = typeof rawPath === 'string' && rawPath.trim() ? resolveHomePath(rawPath) : '';
-  if (!path || !isDirectory(path)) throw new Error('Choose an existing project folder.');
-  const real = realpathSync(path);
-  const id = `ws_${sha256(real).slice(0, 12)}`;
-  const previous = activeWorkspace();
-  if (previous && previous.id !== id) {
-    // Detach the old project cleanly: pause its active work, stop its processes and close its Bridge.
-    for (const task of store.listTasks(previous.id)) if (agents.isRunning(task.id)) agents.pause(task.id);
-    await runner.stop(previous.id);
-    for (const term of terminals.list(previous.id)) await terminals.close(term.id);
-    bridge.disconnect(previous.id);
-  }
-  const kind = (await import('./util')).kindFromMarkers(real);
-  const hasGit = existsSync(join(real, '.git'));
-  const existing = store.getWorkspace(id);
-  const ws = store.upsertWorkspace({ id, name: real.split('/').filter(Boolean).pop() ?? 'project', path: real, kind, hasGit, createdAt: existing?.createdAt ?? nowIso(), lastOpenedAt: nowIso() });
-  const branch = await git.currentBranch(ws);
-  store.setMeta(`branch:${id}`, branch);
-  store.setMeta('activeWorkspaceId', id);
-  const out = { ...ws, gitBranch: branch, projectConfig: summarizeProjectConfig(ws) };
-  // The Bridge is a long-lived stdio child per workspace. Connect before returning so status is observed, not assumed.
-  await connectBridge(id);
-  return out;
-}
-
-function closeWorkspace(): Promise<void> {
-  return serializeWorkspaceOp(() => closeWorkspaceNow());
-}
-
-async function closeWorkspaceNow(): Promise<void> {
-  const ws = activeWorkspace();
-  if (!ws) return;
-  for (const task of store.listTasks(ws.id)) {
-    if (agents.isRunning(task.id)) agents.pause(task.id);
-  }
-  await runner.stop(ws.id);
-  for (const term of terminals.list(ws.id)) await terminals.close(term.id);
-  bridge.disconnect(ws.id);
-  store.setMeta('activeWorkspaceId', null);
-}
-
-async function bootstrap(): Promise<Bootstrap> {
-  const ws = activeWorkspace();
-  let active = ws;
-  if (ws) {
-    const branch = await git.currentBranch(ws);
-    store.setMeta(`branch:${ws.id}`, branch);
-    active = { ...ws, gitBranch: branch, kind: (await import('./util')).kindFromMarkers(ws.path), projectConfig: summarizeProjectConfig(ws) };
-    // Start connecting without blocking the first paint. The status event updates the UI with the observed result.
-    if (!bridge.isConnected(ws.id) && bridge.getStatus(ws.id).state !== 'connecting') void connectBridge(ws.id);
-  }
-  return {
-    settings: redactSettings(settings),
-    workspaces: store.listWorkspaces().map((w) => ({ ...w, gitBranch: store.getMeta(`branch:${w.id}`), projectConfig: summarizeProjectConfig(w) })),
-    activeWorkspace: active,
-    tasks: active ? store.listTasks(active.id) : store.listTasks(),
-    bridge: active ? bridge.getStatus(active.id) : bridge.getStatus(),
-    modelCapabilities: store.listCapabilities(),
-    toolchains: await detectToolchains(),
-    appVersion: app.getVersion(),
-    dataDir: dataDir(),
-  };
-}
-
-function versionLine(stdout: string): string | null {
-  const first = stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
-  return first ? first.slice(0, 100) : null;
-}
-
-async function probeTool(command: string, args: string[]): Promise<string | null> {
-  try {
-    const { stdout, stderr } = await execFileAsync(command, args, { timeout: 2500, env: { ...process.env, PATH: safePathEnv(process.platform, process.env.PATH ?? process.env.Path, homedir()) } });
-    return versionLine(stdout || stderr);
-  } catch {
-    return null;
-  }
-}
-
-async function detectToolchains(): Promise<ToolchainInfo[]> {
-  if (toolchainsPromise) return toolchainsPromise;
-  toolchainsPromise = (async () => {
-    const defs: { id: string; name: string; command: string; args: string[]; operations: string[]; note: string }[] = [
-      { id: 'node', name: 'Node.js', command: 'node', args: ['--version'], operations: ['test', 'build', 'lint'], note: 'JavaScript/TypeScript runtime' },
-      { id: 'npm', name: 'npm', command: 'npm', args: ['--version'], operations: ['test', 'build', 'lint', 'format_check', 'type_check'], note: 'Node package manager' },
-      { id: 'python3', name: 'Python', command: 'python3', args: ['--version'], operations: ['test', 'build', 'lint', 'format_check'], note: 'Python runtime' },
-      { id: 'pytest', name: 'pytest', command: 'python3', args: ['-m', 'pytest', '--version'], operations: ['test'], note: 'Python test runner' },
-      { id: 'rustc', name: 'Rust', command: 'rustc', args: ['--version'], operations: ['build', 'test', 'type_check'], note: 'Rust compiler' },
-      { id: 'cargo', name: 'Cargo', command: 'cargo', args: ['--version'], operations: ['test', 'build', 'lint', 'type_check', 'format_check'], note: 'Rust build tool' },
-      { id: 'gcc', name: 'GCC', command: 'gcc', args: ['--version'], operations: ['build'], note: 'C/C++ compiler' },
-      { id: 'g++', name: 'G++', command: 'g++', args: ['--version'], operations: ['build'], note: 'C++ compiler' },
-      { id: 'cmake', name: 'CMake', command: 'cmake', args: ['--version'], operations: ['build', 'test'], note: 'C/C++ build system' },
-      { id: 'make', name: 'Make', command: 'make', args: ['--version'], operations: ['build', 'test'], note: 'Make build tool' },
-      { id: 'git', name: 'Git', command: 'git', args: ['--version'], operations: ['status', 'diff', 'log'], note: 'Version control' },
-    ];
-    const results = await Promise.all(defs.map(async (d) => {
-      const version = await probeTool(d.command, d.args);
-      const info: ToolchainInfo = { id: d.id, name: d.name, installed: version !== null, version, operations: d.operations, verified: version !== null, note: `${d.note}. Detected by a version probe; the Bridge still validates each project operation before running it.` };
-      return info;
-    }));
-    return results;
-  })();
-  return toolchainsPromise;
-}
-
 function setupIpc(): void {
   const handle = (channel: string, fn: (...args: never[]) => unknown) => {
     ipcMain.handle(channel, async (_event, ...args: unknown[]) => fn(...(args as never[])));
   };
 
-  handle('app:bootstrap', () => bootstrap());
+  // ---- app ---------------------------------------------------------------
+  handle('app:bootstrap', () => runtime.bootstrap(app.getVersion()));
   handle('app:chooseDirectory', async (mode: 'open' | 'parent') => {
-    const active = activeWorkspace();
+    const active = runtime.activeWorkspace();
     const defaultPath = mode === 'parent' ? defaultProjectsDir() : active?.path ?? defaultProjectsDir();
     if (mode === 'parent' && !existsSync(defaultPath)) mkdirSync(defaultPath, { recursive: true });
     const result = await dialog.showOpenDialog(mainWindow!, { title: mode === 'parent' ? 'Choose where to create the project' : 'Open a project folder', defaultPath, properties: ['openDirectory', 'createDirectory'] });
@@ -255,18 +73,9 @@ function setupIpc(): void {
     const mime = ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : ext === 'gif' ? 'image/gif' : 'image/jpeg';
     return `data:${mime};base64,${readFileSync(file).toString('base64')}`;
   });
-  handle('app:createProject', async (input: { name: string; parentDir: string; template: string }) => {
-    if (!input || typeof input.name !== 'string' || typeof input.parentDir !== 'string') throw new Error('Project name and folder are required.');
-    const templates = ['empty', 'vanilla-web', 'python-cli', 'node-cli', 'rust-cli'];
-    if (!templates.includes(input.template)) throw new Error('Unknown project template.');
-    const created = createProject(resolveHomePath(input.parentDir), input.name, input.template as Parameters<typeof createProject>[2]);
-    if (!existsSync(join(created.path, '.git'))) {
-      await execFileAsync('git', ['init', '-q'], { cwd: created.path, timeout: 5000 }).catch(() => undefined);
-    }
-    return openWorkspace(created.path);
-  });
-  handle('app:openWorkspace', (path: string) => openWorkspace(path));
-  handle('app:closeWorkspace', () => closeWorkspace());
+  handle('app:createProject', (input: { name: string; parentDir: string; template: string }) => runtime.createProject(input));
+  handle('app:openWorkspace', (path: string) => runtime.openWorkspace(path));
+  handle('app:closeWorkspace', () => runtime.closeWorkspace());
   handle('app:openPreviewWindow', (url: string) => openPreviewWindow(String(url ?? '')));
   ipcMain.on('app:windowControl', (_event, action: string) => {
     if (!mainWindow) return;
@@ -275,173 +84,114 @@ function setupIpc(): void {
     else if (action === 'close') mainWindow.close();
   });
 
-  handle('settings:update', async (patch: unknown) => {
-    const previous = settings;
-    const cleanPatch: Record<string, unknown> = isRecord(patch) ? JSON.parse(JSON.stringify(patch)) as Record<string, unknown> : {};
-    if (isRecord(cleanPatch?.providers)) {
-      for (const kind of ['lmstudio', 'temuborg']) {
-        const providerPatch = (cleanPatch.providers as Record<string, Record<string, unknown>>)[kind];
-        if (providerPatch && (providerPatch.apiKey === '' || providerPatch.apiKey === '***')) delete providerPatch.apiKey;
-      }
-    }
-    const next = sanitizeSettings(deepMerge(settings, cleanPatch));
-    settings = next;
-    saveSettings();
-    const bridgeChanged = previous.bridge.command !== next.bridge.command || previous.bridge.writeEnabled !== next.bridge.writeEnabled
-      || previous.bridge.allowedOperations.join(',') !== next.bridge.allowedOperations.join(',');
-    for (const kind of ['lmstudio', 'temuborg'] as ProviderKind[]) {
-      const a = previous.providers[kind];
-      const b = next.providers[kind];
-      if (a.baseUrl !== b.baseUrl || a.apiKey !== b.apiKey || a.supportsVision !== b.supportsVision) {
-        store.clearCapabilities(kind);
-        providers.clearContextCache();
-      }
-    }
-    if (!next.subagents.enabled) agents.cancelSubagents();
-    const ws = activeWorkspace();
-    if (bridgeChanged && ws) await connectBridge(ws.id);
-    emit({ type: 'bridge:status', status: ws ? bridge.getStatus(ws.id) : bridge.getStatus() });
-    return redactSettings(settings);
-  });
-
-  handle('providers:status', (kind: ProviderKind) => providers.status(kind));
-  handle('providers:listModels', (kind: ProviderKind) => providers.listModels(kind));
+  // ---- settings & providers ---------------------------------------------
+  handle('settings:update', (patch: unknown) => runtime.updateSettings(patch));
+  handle('providers:status', (kind: ProviderKind) => runtime.providers.status(kind));
+  handle('providers:listModels', (kind: ProviderKind) => runtime.providers.listModels(kind));
   handle('providers:probeModel', async (kind: ProviderKind, model: string) => {
     if (!['lmstudio', 'temuborg'].includes(kind)) throw new Error('Unknown provider.');
     if (typeof model !== 'string' || !model.trim()) throw new Error('Select a model to test.');
-    return providers.probeModel(kind, model.trim());
+    return runtime.providers.probeModel(kind, model.trim());
   });
-  handle('providers:getCapabilities', (kind: ProviderKind, model: string) => store.getCapabilities(kind, model));
+  handle('providers:getCapabilities', (kind: ProviderKind, model: string) => runtime.store.getCapabilities(kind, model));
 
+  // ---- bridge ------------------------------------------------------------
   handle('bridge:status', (workspaceId?: string) => {
-    const ws = workspaceId ? requireWorkspace(workspaceId) : activeWorkspace();
-    return ws ? bridge.getStatus(ws.id) : bridge.getStatus();
+    const ws = workspaceId ? runtime.requireWorkspace(workspaceId) : runtime.activeWorkspace();
+    return ws ? runtime.bridge.getStatus(ws.id) : runtime.bridge.getStatus();
   });
   handle('bridge:reconnect', async (workspaceId?: string) => {
-    const ws = workspaceId ? requireWorkspace(workspaceId) : activeWorkspace();
-    if (!ws) return bridge.getStatus();
-    return connectBridge(ws.id);
+    const ws = workspaceId ? runtime.requireWorkspace(workspaceId) : runtime.activeWorkspace();
+    if (!ws) return runtime.bridge.getStatus();
+    return runtime.connectBridge(ws.id);
   });
   handle('bridge:tools', (workspaceId?: string) => {
-    const ws = workspaceId ? requireWorkspace(workspaceId) : activeWorkspace();
-    return ws ? bridge.tools(ws.id) : [];
+    const ws = workspaceId ? runtime.requireWorkspace(workspaceId) : runtime.activeWorkspace();
+    return ws ? runtime.bridge.tools(ws.id) : [];
   });
 
-  handle('workspace:tree', (workspaceId: string) => files.tree(requireWorkspace(workspaceId)));
-  handle('workspace:refresh', async (workspaceId: string) => {
-    const ws = requireWorkspace(workspaceId);
-    const branch = await git.currentBranch(ws);
-    const hasGit = existsSync(join(ws.path, '.git'));
-    const kind = (await import('./util')).kindFromMarkers(ws.path);
-    store.upsertWorkspace({ id: ws.id, name: ws.name, path: ws.path, kind, hasGit, createdAt: ws.createdAt, lastOpenedAt: ws.lastOpenedAt });
-    store.setMeta(`branch:${ws.id}`, branch);
-    return { ...ws, gitBranch: branch, hasGit, kind, projectConfig: summarizeProjectConfig(ws) };
-  });
-  handle('workspace:gitStatus', (workspaceId: string) => git.status(requireWorkspace(workspaceId)));
+  // ---- workspace & files -------------------------------------------------
+  handle('workspace:tree', (workspaceId: string) => runtime.files.tree(runtime.requireWorkspace(workspaceId)));
+  handle('workspace:refresh', (workspaceId: string) => runtime.refreshWorkspace(workspaceId));
+  handle('workspace:gitStatus', (workspaceId: string) => runtime.git.status(runtime.requireWorkspace(workspaceId)));
   handle('workspace:gitDiff', async (workspaceId: string, rel?: string) => {
-    const ws = requireWorkspace(workspaceId);
-    if (rel) files.resolveInWorkspace(ws, rel);
-    return git.diff(ws, rel);
+    const ws = runtime.requireWorkspace(workspaceId);
+    if (rel) runtime.files.resolveInWorkspace(ws, rel);
+    return runtime.git.diff(ws, rel);
   });
-  handle('workspace:gitLog', (workspaceId: string) => git.log(requireWorkspace(workspaceId)));
-  handle('workspace:previewCommands', (workspaceId: string) => detectPreviewCommands(requireWorkspace(workspaceId)));
-  handle('workspace:approvalRules', (workspaceId: string) => {
-    const ws = requireWorkspace(workspaceId);
-    return store.getApprovalRules(ws.id) ?? defaultApprovalRules(ws);
-  });
-  handle('workspace:updateApprovalRules', (workspaceId: string, patch: Partial<ApprovalRules>) => {
-    const ws = requireWorkspace(workspaceId);
-    const current = store.getApprovalRules(ws.id) ?? defaultApprovalRules(ws);
-    const next: ApprovalRules = {
-      autoApproveReadOnlyShell: patch?.autoApproveReadOnlyShell !== undefined ? Boolean(patch.autoApproveReadOnlyShell) : current.autoApproveReadOnlyShell,
-      autoApproveWriteDirs: patch?.autoApproveWriteDirs !== undefined ? (Array.isArray(patch.autoApproveWriteDirs) ? patch.autoApproveWriteDirs.map(String) : current.autoApproveWriteDirs) : current.autoApproveWriteDirs,
-    };
-    return store.setApprovalRules(ws.id, next);
-  });
+  handle('workspace:gitLog', (workspaceId: string) => runtime.git.log(runtime.requireWorkspace(workspaceId)));
+  handle('workspace:previewCommands', (workspaceId: string) => runtime.previewCommands(workspaceId));
+  handle('workspace:mcpConfig', (workspaceId: string) => runtime.mcpConfig(workspaceId));
+  handle('workspace:trustMcp', (workspaceId: string) => runtime.trustMcp(workspaceId));
+  handle('workspace:skills', (workspaceId: string) => runtime.skills(workspaceId));
+  handle('workspace:approvalRules', (workspaceId: string) => runtime.approvalRules(workspaceId));
+  handle('workspace:updateApprovalRules', (workspaceId: string, patch: Record<string, unknown>) => runtime.updateApprovalRules(workspaceId, patch as never));
 
-  handle('files:read', (workspaceId: string, rel: string) => files.read(requireWorkspace(workspaceId), rel));
-  handle('files:write', (workspaceId: string, rel: string, content: string, baseSha256: string | null) => files.write(requireWorkspace(workspaceId), rel, String(content), baseSha256 ?? null));
-  handle('files:create', (workspaceId: string, rel: string, kind: 'file' | 'directory') => files.create(requireWorkspace(workspaceId), rel, kind === 'directory' ? 'directory' : 'file'));
-  handle('files:rename', (workspaceId: string, from: string, to: string) => files.rename(requireWorkspace(workspaceId), from, to));
-  handle('files:remove', (workspaceId: string, rel: string) => files.remove(requireWorkspace(workspaceId), rel));
-  handle('files:search', (workspaceId: string, query: string) => files.search(requireWorkspace(workspaceId), String(query ?? '')));
-  handle('files:symbols', (workspaceId: string, query: string) => files.symbols(requireWorkspace(workspaceId), String(query ?? '')));
-  handle('files:attach', (workspaceId: string, rel: string) => files.attach(requireWorkspace(workspaceId), rel));
+  handle('files:read', (workspaceId: string, rel: string) => runtime.files.read(runtime.requireWorkspace(workspaceId), rel));
+  handle('files:write', (workspaceId: string, rel: string, content: string, baseSha256: string | null) => runtime.files.write(runtime.requireWorkspace(workspaceId), rel, String(content), baseSha256 ?? null));
+  handle('files:create', (workspaceId: string, rel: string, kind: 'file' | 'directory') => runtime.files.create(runtime.requireWorkspace(workspaceId), rel, kind === 'directory' ? 'directory' : 'file'));
+  handle('files:rename', (workspaceId: string, from: string, to: string) => runtime.files.rename(runtime.requireWorkspace(workspaceId), from, to));
+  handle('files:remove', (workspaceId: string, rel: string) => runtime.files.remove(runtime.requireWorkspace(workspaceId), rel));
+  handle('files:search', (workspaceId: string, query: string) => runtime.files.search(runtime.requireWorkspace(workspaceId), String(query ?? '')));
+  handle('files:symbols', (workspaceId: string, query: string) => runtime.files.symbols(runtime.requireWorkspace(workspaceId), String(query ?? '')));
+  handle('files:attach', (workspaceId: string, rel: string) => runtime.files.attach(runtime.requireWorkspace(workspaceId), rel));
+  handle('files:locked', (workspaceId: string) => runtime.listLockedFiles(workspaceId));
+  handle('files:setLocked', (workspaceId: string, rel: string, locked: boolean) => runtime.setFileLocked(workspaceId, rel, Boolean(locked)));
 
-  handle('tasks:list', (workspaceId?: string) => store.listTasks(workspaceId || undefined));
+  // ---- tasks & changes ---------------------------------------------------
+  handle('tasks:list', (workspaceId?: string) => runtime.store.listTasks(workspaceId || undefined));
   handle('tasks:get', (taskId: string) => {
-    const detail = store.getTaskDetail(taskId);
+    const detail = runtime.store.getTaskDetail(taskId);
     if (!detail) throw new Error('Task not found.');
     return detail;
   });
-  handle('tasks:send', (input: { taskId?: string; workspaceId: string; goal: string; mode: TaskMode; attachments?: Attachment[] }) => agents.sendTask(input));
-  handle('tasks:stop', (taskId: string) => agents.stop(taskId));
-  handle('tasks:pause', (taskId: string) => agents.pause(taskId));
-  handle('tasks:resume', (taskId: string) => agents.resume(taskId));
+  handle('tasks:send', (input: { taskId?: string; workspaceId: string; goal: string; mode: TaskMode; agentMode?: AgentMode; attachments?: Attachment[] }) => runtime.agents.sendTask(input));
+  handle('tasks:stop', (taskId: string) => runtime.agents.stop(taskId));
+  handle('tasks:pause', (taskId: string) => runtime.agents.pause(taskId));
+  handle('tasks:resume', (taskId: string) => runtime.agents.resume(taskId));
   handle('tasks:resolveApproval', (input: unknown) => {
     const parsed = parseApprovalDecision(input);
     if (!parsed) throw new Error('Approval input is invalid.');
-    return agents.resolveApproval(parsed);
+    return runtime.agents.resolveApproval(parsed);
   });
-  handle('tasks:reconcile', (taskId: string, action: 'continue' | 'cancel') => agents.reconcile(taskId, action));
-  handle('tasks:remove', (taskId: string) => {
-    const task = store.getTask(taskId);
-    if (!task) return;
-    if (agents.isRunning(taskId)) throw new Error('Stop the task before removing it.');
-    store.deleteTask(taskId);
-    emit({ type: 'task:update', taskId, workspaceId: task.workspaceId });
-  });
-  handle('tasks:compact', (taskId: string) => agents.compactTask(taskId));
-  handle('tasks:rewind', (taskId: string, turnId: string): Promise<RewindResult> => agents.rewindTask(taskId, String(turnId ?? '')));
+  handle('tasks:reconcile', (taskId: string, action: 'continue' | 'cancel') => runtime.agents.reconcile(taskId, action));
+  handle('tasks:remove', (taskId: string) => runtime.removeTask(taskId));
+  handle('tasks:compact', (taskId: string) => runtime.agents.compactTask(taskId));
+  handle('tasks:setAgentMode', (taskId: string, mode: AgentMode) => runtime.setAgentMode(taskId, mode));
+  handle('tasks:rewind', (taskId: string, turnId: string, scope?: RewindScope) => runtime.rewindTask(taskId, String(turnId ?? ''), scope));
 
-  handle('changes:list', (workspaceId: string) => agents.refreshPatchStaleness(requireWorkspace(workspaceId)));
-  handle('changes:rollback', (patchId: string) => agents.rollbackPatch(patchId));
+  handle('changes:list', (workspaceId: string) => runtime.agents.refreshPatchStaleness(runtime.requireWorkspace(workspaceId)));
+  handle('changes:rollback', (patchId: string) => runtime.agents.rollbackPatch(patchId));
   handle('changes:applyHunks', (input: unknown) => {
     const parsed = parseHunkDecisions(input);
     if (!parsed) throw new Error('Hunk decision input is invalid.');
-    return agents.applyPatchHunks(parsed);
+    return runtime.agents.applyPatchHunks(parsed);
   });
 
-  handle('terminal:create', (input: { workspaceId: string; cwd?: string; title?: string }) => terminals.create(input));
+  // ---- terminal & preview runner -----------------------------------------
+  handle('terminal:create', (input: { workspaceId: string; cwd?: string; title?: string }) => runtime.terminals.create(input));
   ipcMain.on('terminal:write', (_event, sessionId: unknown, data: unknown) => {
     if (typeof sessionId !== 'string' || typeof data !== 'string' || data.length > 1_000_000) return;
-    terminals.write(sessionId, data);
+    runtime.terminals.write(sessionId, data);
   });
   ipcMain.on('terminal:resize', (_event, sessionId: unknown, cols: unknown, rows: unknown) => {
     if (typeof sessionId !== 'string') return;
     const c = Number(cols);
     const r = Number(rows);
     if (!Number.isInteger(c) || !Number.isInteger(r)) return;
-    terminals.resize(sessionId, clamp(c, 2, 500), clamp(r, 1, 200));
+    runtime.terminals.resize(sessionId, clamp(c, 2, 500), clamp(r, 1, 200));
   });
-  handle('terminal:close', (sessionId: string) => terminals.close(sessionId));
+  handle('terminal:close', (sessionId: string) => runtime.terminals.close(sessionId));
 
-  handle('runner:start', async (workspaceId: string, commandIndex?: number) => {
-    const ws = requireWorkspace(workspaceId);
-    if (bridge.isConnected(ws.id) && !store.getMeta(`preview-auth:${ws.id}`)) {
-      // A local launch via Run is an explicit operator action; no extra prompt is needed.
-      store.setMeta(`preview-auth:${ws.id}`, '1');
-    }
-    const commands = detectPreviewCommands(ws);
-    const session = await runner.start(ws, commands, Number(commandIndex) || 0);
-    store.setMeta(`preview-command:${ws.id}`, String(Number(commandIndex) || 0));
-    return session;
-  });
-  handle('runner:stop', (workspaceId: string) => runner.stop(requireWorkspace(workspaceId).id));
-  handle('runner:status', (workspaceId: string) => runner.status(requireWorkspace(workspaceId).id));
+  handle('runner:start', (workspaceId: string, commandIndex?: number) => runtime.runPreview(workspaceId, Number(commandIndex) || 0));
+  handle('runner:stop', (workspaceId: string) => runtime.runner.stop(runtime.requireWorkspace(workspaceId).id));
+  handle('runner:status', (workspaceId: string) => runtime.runner.status(runtime.requireWorkspace(workspaceId).id));
 
-  handle('memory:list', (workspaceId: string) => store.listMemory(requireWorkspace(workspaceId).id));
+  // ---- memory ------------------------------------------------------------
+  handle('memory:list', (workspaceId: string) => runtime.store.listMemory(runtime.requireWorkspace(workspaceId).id));
   handle('memory:add', (input: { workspaceId: string; kind: MemoryEntry['kind']; title: string; content: string; provenance?: string }) => {
-    requireWorkspace(input.workspaceId);
     if (!parseMemoryKind(input.kind)) throw new Error('Unknown memory kind.');
-    if (typeof input.title !== 'string' || !input.title.trim() || typeof input.content !== 'string' || !input.content.trim()) throw new Error('Memory needs a title and content.');
-    const content = redactSecrets(input.content.trim()).slice(0, 6000);
-    const entry: MemoryEntry = {
-      id: newId('mem'), workspaceId: input.workspaceId, kind: input.kind, title: redactSecrets(input.title.trim()).slice(0, 140), content,
-      provenance: typeof input.provenance === 'string' && input.provenance.trim() ? input.provenance.trim().slice(0, 160) : 'operator', createdAt: nowIso(), updatedAt: nowIso(),
-    };
-    store.addMemory(entry);
-    return entry;
+    return runtime.addMemory({ ...input, kind: input.kind });
   });
   handle('memory:update', (id: string, patch: { title?: string; content?: string; kind?: MemoryEntry['kind'] }) => {
     if (typeof id !== 'string' || !isRecord(patch)) throw new Error('Memory update input is invalid.');
@@ -453,14 +203,14 @@ function setupIpc(): void {
       if (!kind) throw new Error('Unknown memory kind.');
       clean.kind = kind;
     }
-    store.updateMemory(id, clean);
-    const row = store.listWorkspaces().flatMap((w) => store.listMemory(w.id)).find((m) => m.id === id);
+    runtime.store.updateMemory(id, clean);
+    const row = runtime.store.listWorkspaces().flatMap((w) => runtime.store.listMemory(w.id)).find((m) => m.id === id);
     if (!row) throw new Error('Memory entry not found.');
     return row;
   });
   handle('memory:remove', (id: string) => {
     if (typeof id !== 'string') throw new Error('Memory id is invalid.');
-    store.removeMemory(id);
+    runtime.store.removeMemory(id);
   });
 }
 
@@ -510,17 +260,9 @@ function createWindow(): void {
   });
 
   const contents = mainWindow.webContents;
-  const cleanupRendererChildren = (): void => {
-    try {
-      terminals?.closeAll();
-      runner?.stopAll();
-    } catch {
-      /* best effort cleanup after a renderer crash or reload */
-    }
-  };
-  contents.on('render-process-gone', cleanupRendererChildren);
-  contents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
-    if (isMainFrame) cleanupRendererChildren();
+  // Renderer reloads/crashes must not kill running agents, terminals or dev servers; the headless core owns them.
+  contents.on('render-process-gone', () => {
+    console.error('Source Forge renderer process ended; the core runtime and its children stay alive.');
   });
   contents.on('will-navigate', (event, rawUrl) => {
     let target: URL;
@@ -540,7 +282,6 @@ function createWindow(): void {
       return;
     }
     const dev = currentUrl.protocol === 'http:' && currentUrl.port === '5173';
-    // In production only the bundled index.html itself is a valid in-app target; any other file:// URL is blocked.
     const allowed = dev ? target.origin === currentUrl.origin : target.protocol === 'file:' && target.pathname === currentUrl.pathname;
     if (!allowed) {
       event.preventDefault();
@@ -566,7 +307,6 @@ function createWindow(): void {
     webPreferences.webSecurity = true;
     delete (webPreferences as unknown as Record<string, unknown>).allowpopups;
     if (params.preload) delete params.preload;
-    // The webview attribute enables popups by its presence even when set to "false".
     delete params.allowpopups;
   }) as never);
   contents.on('did-attach-webview' as never, ((_event: Electron.Event, guest: Electron.WebContents) => {
@@ -588,7 +328,7 @@ function createWindow(): void {
 async function probeProviderHealth(): Promise<void> {
   if (shuttingDown) return;
   try {
-    const connection = await providers.status(settings.provider);
+    const connection = await runtime.providers.status(runtime.settings.provider);
     emit({ type: 'health:update', connection });
     if (connection.ok) healthDelayMs = HEALTH_BASE_MS;
     else healthDelayMs = Math.min(HEALTH_MAX_MS, Math.max(HEALTH_BASE_MS, healthDelayMs * 2));
@@ -616,43 +356,20 @@ function stopHealthMonitor(): void {
 async function startup(): Promise<void> {
   helperPath = app.isPackaged ? join(process.resourcesPath, 'pty_bridge.py') : join(app.getAppPath(), 'resources', 'pty_bridge.py');
   iconPath = app.isPackaged ? join(process.resourcesPath, 'icon.png') : join(app.getAppPath(), 'resources', 'icon.png');
-  const dir = dataDir();
-  store = new Store(join(dir, 'source-forge.db'));
-  settings = loadSettings();
-  const recovered = store.recoverInterruptedTasks();
-  if (recovered.length) store.setMeta('recoveredAt', nowIso());
-
-  providers = new ProviderService(() => settings, (cap) => store.saveCapabilities(cap));
-  bridge = new BridgeManager(() => settings, (id) => store.getWorkspace(id));
-  files = new WorkspaceService((workspaceId, paths) => {
-    const ws = store.getWorkspace(workspaceId);
-    if (ws) agents?.refreshPatchStaleness(ws);
-    emit({ type: 'file:changed', workspaceId, paths });
-    emit({ type: 'changes:update', workspaceId });
-  });
-  const rewindRecovery = recoverTurnCheckpointJournals(files);
-  if (rewindRecovery.failed.length) {
-    console.error('Source Forge could not finish some rewind journals:', rewindRecovery.failed.map((f) => `${f.journal}: ${f.error}`).join('; '));
-  }
-  git = new GitService();
-  agents = new AgentService({
-    store, providers, bridge, git, files, getSettings: () => settings, getWorkspace: (id) => store.getWorkspace(id), emit,
-  });
-  bridge.onStatus((status) => emit({ type: 'bridge:status', status }));
-  bridge.setElicitationHandler((request, workspaceId) => agents.handleElicitation(workspaceId, request));
-  runner = new ProcessRunner((session: PreviewSession) => emit({ type: 'preview:update', workspaceId: session.workspaceId, session }));
-  terminals = new TerminalManager(
+  runtime = new CoreRuntime({
+    dataDir: dataDir(),
+    log: (message) => console.error(message),
+    emit,
     helperPath,
-    (workspaceId, cwd) => {
-      const ws = requireWorkspace(workspaceId);
-      if (!cwd) return ws.path;
-      const target = files.resolveInWorkspace(ws, cwd);
-      if (!isDirectory(target.absolute)) throw new Error('Terminal working directory is not a folder.');
-      return target.absolute;
+    encryptSecret,
+    decryptSecret,
+    terminalData: (payload) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('terminal:data', payload);
     },
-    (payload) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('terminal:data', payload); },
-    (payload) => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('terminal:exit', payload); },
-  );
+    terminalExit: (payload) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('terminal:exit', payload);
+    },
+  });
   setupIpc();
   createWindow();
   startHealthMonitor();
@@ -682,6 +399,10 @@ if (!gotLock) {
     app.quit();
   });
 
+  process.on('SIGTERM', () => {
+    app.quit();
+  });
+
   app.on('before-quit', (event) => {
     if (quitComplete) return;
     event.preventDefault();
@@ -690,26 +411,9 @@ if (!gotLock) {
     void (async () => {
       stopHealthMonitor();
       try {
-        runner?.stopAll();
-        terminals?.closeAll();
-        bridge?.disconnect();
+        await runtime?.shutdown();
       } catch {
         /* best effort during shutdown */
-      }
-      // Give process groups a brief moment to exit on SIGTERM/SIGHUP, then force-kill survivors.
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 250));
-      try {
-        runner?.forceKillAll();
-        terminals?.forceKillAll();
-      } catch {
-        /* best effort during shutdown */
-      }
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, 100));
-      try {
-        store?.flushBatchedWrites();
-        store?.close();
-      } catch {
-        /* already closed */
       }
       quitComplete = true;
       app.quit();

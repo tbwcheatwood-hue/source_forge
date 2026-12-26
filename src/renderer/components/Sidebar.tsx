@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, Clock3, FileCode2, FilePlus2, FileText, Folder, FolderGit2, FolderOpen, FolderPlus,
-  GitBranch, GitCompareArrows, History, LoaderCircle, Pencil, Plus, Search, Settings, Terminal as TerminalIcon, Trash2, X, XCircle, FolderKanban,
+  GitBranch, GitCompareArrows, History, LoaderCircle, Lock, LockOpen, Pencil, Plus, Search, Settings, Terminal as TerminalIcon, Trash2, X, XCircle, FolderKanban,
 } from 'lucide-react';
 import type { SearchResult, SymbolResult, TaskState, TreeEntry } from '../../shared/contracts';
 import { basename, cleanError, dirname, evidenceChecklist, relativeTime, truncate } from '../lib';
@@ -65,9 +65,10 @@ function fileIcon(path: string) {
 }
 
 export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focusSignal: number }) {
-  const { workspace, workspaces, tree, gitStatus, detail, tasks, activeTaskId, activeFile } = ctrl;
+  const { workspace, workspaces, tree, gitStatus, detail, tasks, activeTaskId, activeFile, lockedFiles } = ctrl;
   const { setTab, setNewProjectOpen, setActiveFile } = ctrl.setters;
-  const { openProject, openWorkspaceByPath, closeProject, openFile, selectTask, newTask, removeTask, createEntry, renameEntry, deleteEntry, refreshWorkspaceTree } = ctrl.actions;
+  const { openProject, openWorkspaceByPath, closeProject, openFile, selectTask, newTask, removeTask, createEntry, renameEntry, deleteEntry, refreshWorkspaceTree, toggleLock } = ctrl.actions;
+  const [fileMenu, setFileMenu] = useState<{ path: string; x: number; y: number } | null>(null);
   const [projectMenu, setProjectMenu] = useState(false);
   const [query, setQuery] = useState('');
   const [searchMode, setSearchMode] = useState<'text' | 'symbols'>('text');
@@ -105,7 +106,16 @@ export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focu
     setQuery('');
     setTextResults([]);
     setSymbolResults([]);
+    setFileMenu(null);
   }, [workspace?.id]);
+
+  useEffect(() => {
+    if (!fileMenu) return;
+    const close = () => setFileMenu(null);
+    window.addEventListener('mousedown', close);
+    window.addEventListener('blur', close);
+    return () => { window.removeEventListener('mousedown', close); window.removeEventListener('blur', close); };
+  }, [fileMenu]);
 
   useEffect(() => {
     if (prompt) {
@@ -294,6 +304,7 @@ export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focu
                       className={`tree-row ${isActive ? 'active' : ''}`}
                       style={{ paddingLeft: 8 + entry.depth * 14 }}
                       onClick={() => { if (isDir) toggleDir(entry.path); else void openFile(entry.path); }}
+                      onContextMenu={(e) => { if (isDir) return; e.preventDefault(); setFileMenu({ path: entry.path, x: e.clientX, y: e.clientY }); }}
                       title={entry.path}
                     >
                       {isDir ? (
@@ -308,6 +319,7 @@ export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focu
                         </>
                       )}
                       <span className="tree-name">{entry.name}</span>
+                      {!isDir && lockedFiles.includes(entry.path) && <span className="tree-lock" title="Locked: agent edits are blocked"><Lock size={11} /></span>}
                       {isActive && ctrl.openTabs.find((t) => t.path === activeFile)?.dirty && <span className="dirty-dot" title="Unsaved changes" />}
                     </button>
                   );
@@ -415,6 +427,19 @@ export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focu
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {fileMenu && (
+        <div className="file-context-menu" style={{ left: fileMenu.x, top: fileMenu.y }} onMouseDown={(e) => e.stopPropagation()} role="menu">
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => { void toggleLock(fileMenu.path); setFileMenu(null); }}
+          >
+            {lockedFiles.includes(fileMenu.path) ? <LockOpen size={12} /> : <Lock size={12} />}
+            {lockedFiles.includes(fileMenu.path) ? 'Unlock file' : 'Lock file (block agent edits)'}
+          </button>
         </div>
       )}
 

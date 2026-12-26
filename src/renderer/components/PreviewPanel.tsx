@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  Bug, CircleStop, ExternalLink, Globe2, LoaderCircle, Monitor, Play, RefreshCw, Send, Smartphone, Tablet, TerminalSquare, Trash2, X,
+  Bug, CircleStop, Crosshair, ExternalLink, Globe2, LoaderCircle, Monitor, Play, RefreshCw, Smartphone, Tablet, TerminalSquare, Trash2, X, Wrench,
 } from 'lucide-react';
 import type { PreviewSession } from '../../shared/contracts';
+import { buildPickerScript, isAllowedPreviewPickerUrl, sanitizePickedElement } from '../../shared/previewPicker';
 import type { Controller } from '../state/useController';
 import { usePreviewSession } from '../state/liveStore';
 
@@ -40,7 +41,14 @@ function PreviewWebview({
     const el = webviewRef.current;
     if (!el) return;
     setReady(false);
-    const onDomReady = () => setReady(true);
+    const onDomReady = () => {
+      setReady(true);
+      try {
+        void (el as unknown as { executeJavaScript?: (code: string) => Promise<unknown> }).executeJavaScript?.(`(function(){ if(window.__sfErrHook) return; window.__sfErrHook=true; window.addEventListener('error', function(e){ try{ var stack = e.error && e.error.stack ? String(e.error.stack) : ''; console.error('[uncaught] ' + (e.message||'error') + ' @ ' + (e.filename||'') + ':' + (e.lineno||0) + (stack ? '\\n' + stack : '')); }catch(_){} }); window.addEventListener('unhandledrejection', function(e){ try{ console.error('[unhandledrejection] ' + String((e.reason && (e.reason.stack || e.reason.message)) || e.reason)); }catch(_){} }); })();`).catch(() => undefined);
+      } catch {
+        /* error bridge is best effort */
+      }
+    };
     const onConsoleMessage = (event: Event & { level?: number; message?: string; lineNumber?: number; sourceId?: string }) => {
       cbRef.current.onConsole({ level: event.level ?? 0, message: event.message ?? '', line: event.lineNumber ?? 0, source: event.sourceId ?? '' });
     };
@@ -80,6 +88,7 @@ export function PreviewPanel({ ctrl, active }: { ctrl: Controller; active: boole
   const preview = usePreviewSession(workspace?.id ?? null);
   const { setPreviewCommandIndex } = ctrl.setters;
   const { runProject, stopPreview, toast, queueAgentPrompt } = ctrl.actions;
+  const { setPickedElement } = ctrl.setters;
   const [viewport, setViewport] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [showConsole, setShowConsole] = useState(false);
   const [consoleLines, setConsoleLines] = useState<ConsoleLine[]>([]);
@@ -88,6 +97,35 @@ export function PreviewPanel({ ctrl, active }: { ctrl: Controller; active: boole
   const [dismissedErrorKey, setDismissedErrorKey] = useState<string | null>(null);
   const webviewRef = useRef<HTMLElement | null>(null);
   const consoleId = useRef(0);
+  const [pickerActive, setPickerActive] = useState(false);
+  const pickerAllowed = Boolean(preview?.url && isAllowedPreviewPickerUrl(preview.url));
+
+  const togglePicker = async () => {
+    const el = webviewRef.current as unknown as { executeJavaScript?: (code: string) => Promise<unknown> } | null;
+    if (pickerActive) {
+      setPickerActive(false);
+      try {
+        await el?.executeJavaScript?.('window.__sfPickerCleanup && window.__sfPickerCleanup(); window.__sfPickerResult && window.__sfPickerResult(null); window.__sfPickerResult = null;');
+      } catch {
+        /* picker was not injected */
+      }
+      return;
+    }
+    if (!pickerAllowed || !el?.executeJavaScript) return;
+    setPickerActive(true);
+    try {
+      const raw = await el.executeJavaScript(`new Promise((resolve) => { window.__sfPickerResult = resolve; ${buildPickerScript()} })`);
+      const pick = sanitizePickedElement(raw);
+      if (pick) {
+        setPickedElement(pick);
+        toast('info', `Picked <${pick.tag}>${pick.component ? ` in ${pick.component}` : ''}. It is attached to the prompt.`);
+      }
+    } catch {
+      toast('warning', 'Element picker could not inspect the preview page.');
+    } finally {
+      setPickerActive(false);
+    }
+  };
 
   useEffect(() => {
     if (!preview || preview.kind !== 'web' || !preview.url) {
@@ -174,7 +212,7 @@ export function PreviewPanel({ ctrl, active }: { ctrl: Controller; active: boole
           {showSendPill && (
             <span className="send-agent-wrap">
               <button type="button" className="send-agent-pill" onClick={sendErrorToAgent} title="Queue this preview error as a prompt in the conversation composer">
-                <Send size={13} /> Send to agent
+                <Wrench size={13} /> Fix in chat
               </button>
               <button type="button" className="pill-dismiss" onClick={() => setDismissedErrorKey(errorKey)} title="Dismiss"><X size={12} /></button>
             </span>
@@ -211,6 +249,14 @@ export function PreviewPanel({ ctrl, active }: { ctrl: Controller; active: boole
               <div className="browser-url" title={preview.url}>
                 <Globe2 size={12} />{preview.url}
                 {loading && <LoaderCircle size={12} className="spin" />}
+                <button
+                  type="button"
+                  className={`picker-btn ${pickerActive ? 'active' : ''}`}
+                  disabled={!pickerAllowed}
+                  onClick={() => void togglePicker()}
+                  title={pickerAllowed ? 'Pick an element in the preview to attach it to the prompt' : 'Element picker is available only for loopback preview URLs'}
+                  aria-label="Pick element in preview"
+                ><Crosshair size={13} /></button>
               </div>
               <div className="browser-tag">isolated preview</div>
             </div>

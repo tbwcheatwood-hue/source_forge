@@ -9,6 +9,8 @@ import type {
 } from '../../shared/contracts';
 import { capIsToolReady, cleanError, clockTime, modeLabel, relativeTime, truncate } from '../lib';
 import type { Controller } from '../state/useController';
+import type { RewindScope } from '../../shared/contracts';
+import { formatPickedElementContext } from '../../shared/previewPicker';
 import { useStreamingMessage, useSubagentRuns, type LiveSubagentRun, type StreamingMessage } from '../state/liveStore';
 import { BrandMark } from './Brand';
 
@@ -230,11 +232,30 @@ function Timeline({ detail, running, streaming, turnCheckpoints, onRewind, rewin
   running: boolean;
   streaming: StreamingMessage | null;
   turnCheckpoints: TurnCheckpoint[];
-  onRewind: (turnId: string) => Promise<void>;
+  onRewind: (turnId: string, scope: RewindScope) => Promise<void>;
   rewinding: boolean;
   liveSubagents: LiveSubagentRun[];
 }) {
-  const [confirmTurn, setConfirmTurn] = useState<string | null>(null);
+  const [rewindMenuTurn, setRewindMenuTurn] = useState<string | null>(null);
+  const prevUserByMsg = useMemo(() => {
+    const map = new Map<string, string>();
+    let lastUser: string | null = null;
+    for (const m of detail.messages) {
+      if (m.role === 'user') lastUser = m.id;
+      else if (m.role === 'assistant' && lastUser) map.set(m.id, lastUser);
+    }
+    return map;
+  }, [detail.messages]);
+  // One rewind control per user turn: show it on the last assistant message of that turn only.
+  const lastAssistantByTurn = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of detail.messages) {
+      if (m.role !== 'assistant') continue;
+      const turnId = prevUserByMsg.get(m.id) ?? m.id;
+      map.set(turnId, m.id);
+    }
+    return map;
+  }, [detail.messages, prevUserByMsg]);
   const items = useMemo<TimelineEntry[]>(() => {
     const entries: TimelineEntry[] = [];
     detail.messages.forEach((message, index) => {
@@ -273,8 +294,6 @@ function Timeline({ detail, running, streaming, turnCheckpoints, onRewind, rewin
           return <div key={`m-${m.id}`} className="runtime-note"><Info size={13} /><span>{m.content}</span></div>;
         }
         if (m.role === 'user') {
-          const checkpoint = turnCheckpoints.find((c) => c.turnId === m.id);
-          const confirming = confirmTurn === m.id;
           return (
             <div key={`m-${m.id}`} className="msg user">
               <div className="msg-body">
@@ -284,24 +303,6 @@ function Timeline({ detail, running, streaming, turnCheckpoints, onRewind, rewin
                 )}
                 <div className="msg-time">
                   {clockTime(m.createdAt)}
-                  {checkpoint && !running && (
-                    <button
-                      type="button"
-                      className={`rewind-btn ${confirming ? 'confirm' : ''}`}
-                      disabled={rewinding}
-                      title={confirming ? 'Click again to restore files and remove this turn and later messages' : 'Restore the workspace to before this turn and truncate the conversation from here'}
-                      onClick={() => {
-                        if (!confirming) {
-                          setConfirmTurn(m.id);
-                        } else {
-                          setConfirmTurn(null);
-                          void onRewind(m.id);
-                        }
-                      }}
-                    >
-                      <RotateCcw size={11} />{confirming ? 'Confirm rewind' : 'Rewind'}
-                    </button>
-                  )}
                 </div>
               </div>
               <div className="avatar user-avatar"><span>You</span></div>
@@ -310,6 +311,10 @@ function Timeline({ detail, running, streaming, turnCheckpoints, onRewind, rewin
         }
         const isStreamingMsg = Boolean(running && streaming && m.id === streaming.messageId);
         const showTyping = isStreamingMsg ? !m.content : running && m.id === lastAssistantId && !m.content;
+        const assistantTurnId = prevUserByMsg.get(m.id) ?? m.id;
+        const assistantCheckpoint = turnCheckpoints.find((c) => c.turnId === assistantTurnId);
+        const isLastAssistantInTurn = lastAssistantByTurn.get(assistantTurnId) === m.id;
+        const menuOpen = rewindMenuTurn === m.id;
         return (
           <div key={`m-${m.id}`} className="msg assistant">
             <div className="avatar sf-avatar"><BrandMark size={17} /></div>
@@ -317,7 +322,28 @@ function Timeline({ detail, running, streaming, turnCheckpoints, onRewind, rewin
               <div className="bubble assistant-bubble">
                 {showTyping ? <span className="typing"><span /><span /><span /></span> : <MarkdownLite text={m.content} />}
               </div>
-              <div className="msg-time">{clockTime(m.createdAt)}{showTyping || isStreamingMsg ? ' · generating' : ''}</div>
+              <div className="msg-time">
+                {clockTime(m.createdAt)}{showTyping || isStreamingMsg ? ' · generating' : ''}
+                {assistantCheckpoint && !running && isLastAssistantInTurn && (
+                  <span className="rewind-wrap">
+                    <button
+                      type="button"
+                      className="rewind-icon-btn"
+                      disabled={rewinding}
+                      title="Rewind to before this turn"
+                      aria-label="Rewind to before this turn"
+                      onClick={() => setRewindMenuTurn(menuOpen ? null : m.id)}
+                    ><RotateCcw size={11} /></button>
+                    {menuOpen && (
+                      <span className="rewind-popover" role="menu">
+                        <button type="button" role="menuitem" disabled={rewinding} onClick={() => { setRewindMenuTurn(null); void onRewind(assistantTurnId, 'files'); }}>Files only</button>
+                        <button type="button" role="menuitem" disabled={rewinding} onClick={() => { setRewindMenuTurn(null); void onRewind(assistantTurnId, 'chat'); }}>Chat only</button>
+                        <button type="button" role="menuitem" disabled={rewinding} onClick={() => { setRewindMenuTurn(null); void onRewind(assistantTurnId, 'both'); }}>Files &amp; Chat</button>
+                      </span>
+                    )}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         );
@@ -327,8 +353,9 @@ function Timeline({ detail, running, streaming, turnCheckpoints, onRewind, rewin
 }
 
 export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
-  const { workspace, detail, activeTaskId, tasks, currentCap, currentProvider, currentModel, bridge, runningTask, hasPendingApproval, probeRunning, pendingApproval, queuedPrompt } = ctrl;
-  const { selectTask, newTask, sendTask, pauseTask, stopTask, resumeTask, reconcileTask, removeTask, attachActiveFile, attachImage, probeSelectedModel, retryBridge, rewindTask, clearQueuedPrompt, toast } = ctrl.actions;
+  const { workspace, detail, activeTaskId, tasks, currentCap, currentProvider, currentModel, bridge, runningTask, hasPendingApproval, probeRunning, pendingApproval, queuedPrompt, agentMode, pickedElement, openTabs } = ctrl;
+  const { selectTask, newTask, sendTask, pauseTask, stopTask, resumeTask, reconcileTask, removeTask, attachActiveFile, attachImage, probeSelectedModel, retryBridge, rewindTask, clearQueuedPrompt, toast, setAgentMode } = ctrl.actions;
+  const { setPickedElement } = ctrl.setters;
   const streaming = useStreamingMessage(detail?.task.id ?? null);
   const liveSubagents = useSubagentRuns(detail?.task.id ?? null);
   const { setSettingsOpen, setSettingsTab, setTab } = ctrl.setters;
@@ -436,10 +463,13 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
     setMode(next);
   };
 
-  const handleRewind = async (turnId: string) => {
+  const handleRewind = async (turnId: string, scope: RewindScope) => {
+    if (scope !== 'chat' && openTabs.some((t) => t.dirty)) {
+      if (!window.confirm('You have unsaved editor buffers. Rewind restores files on disk and will discard those unsaved edits. Continue?')) return;
+    }
     setRewinding(true);
     try {
-      await rewindTask(turnId);
+      await rewindTask(turnId, scope);
     } finally {
       setRewinding(false);
     }
@@ -454,22 +484,26 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
 
   const handleSend = async () => {
     if (sendDisabled) return;
-    const goal = input.trim();
+    const baseGoal = input.trim();
+    if (!baseGoal) return;
+    const goal = pickedElement ? `${baseGoal}\n\n${formatPickedElementContext(pickedElement)}` : baseGoal;
     const atts = attachments;
-    if (!goal) return;
+    const pick = pickedElement;
     setSending(true);
     setErrorText(null);
     setInput('');
     setAttachments([]);
+    setPickedElement(null);
     window.setTimeout(resizeTextarea, 0);
     autoScroll.current = true;
     try {
-      await sendTask(goal, mode, atts);
+      await sendTask(goal, mode, atts, agentMode);
     } catch (err) {
       const message = cleanError(err);
       setErrorText(message);
-      setInput(goal);
+      setInput(baseGoal);
       setAttachments(atts);
+      setPickedElement(pick);
       toast('error', message);
     } finally {
       setSending(false);
@@ -650,8 +684,15 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
         )}
         {errorText && <div className="composer-error"><XCircle size={13} /><span>{errorText}</span><button type="button" className="text-btn" onClick={() => setErrorText(null)}>Dismiss</button></div>}
         <div className={`composer-box ${runningTask ? 'running' : ''}`}>
-          {attachments.length > 0 && (
+          {(attachments.length > 0 || pickedElement) && (
             <div className="composer-atts">
+              {pickedElement && (
+                <span className="attach-chip element-chip" title={`${pickedElement.selector}${pickedElement.component ? ` · ${pickedElement.component}` : ''}`}>
+                  <span className="element-chip-tag">&lt;{pickedElement.tag}&gt;</span>
+                  <span>{truncate(pickedElement.component || pickedElement.selector, 28)}</span>
+                  <button type="button" onClick={() => setPickedElement(null)} title="Remove picked element"><X size={11} /></button>
+                </span>
+              )}
               {attachments.map((a) => (
                 <span key={a.id} className="attach-chip">
                   {a.kind === 'image' && a.dataUrl ? <img src={a.dataUrl} alt="" /> : <Paperclip size={11} />}
@@ -667,6 +708,11 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
             value={input}
             onChange={(e) => { setInput(e.target.value); resizeTextarea(); }}
             onKeyDown={(e) => {
+              if (e.key === 'Tab' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                if (!runningTask) void setAgentMode(agentMode === 'plan' ? 'act' : 'plan');
+                return;
+              }
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void handleSend();
@@ -691,6 +737,10 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
               </div>
             </div>
             <div className="composer-right">
+              <div className="agent-mode-toggle" role="group" aria-label="Plan or Act" title="Tab in the prompt box toggles Plan and Act">
+                <button type="button" className={`agent-mode-btn ${agentMode === 'plan' ? 'active' : ''}`} disabled={runningTask} onClick={() => void setAgentMode('plan')} title="Plan: read-only tools only (Tab)">Plan</button>
+                <button type="button" className={`agent-mode-btn ${agentMode === 'act' ? 'active' : ''}`} disabled={runningTask} onClick={() => void setAgentMode('act')} title="Act: edit and command tools are available (Tab)">Act</button>
+              </div>
               {runningTask ? (
                 <>
                   <button type="button" className="btn btn-small btn-secondary" onClick={() => void pauseTask()} title="Pause at a safe boundary. A running Bridge check keeps running until Hard stop."><Pause size={13} /> Pause</button>
@@ -705,7 +755,7 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
           </div>
         </div>
         <div className="composer-foot">
-          <span>{mode === 'build' ? 'Build · edits and checks require your approval' : mode === 'plan' ? 'Plan · read-only tools' : 'Ask · read-only tools'}</span>
+          <span>{mode === 'build' ? 'Build' : mode === 'plan' ? 'Plan' : 'Ask'} · {agentMode === 'plan' ? 'Plan (read-only)' : 'Act'} · {mode === 'build' && agentMode === 'act' ? 'edits require approval' : 'read-only tools'}</span>
           <span>{!toolReady ? 'Chat only (no verified tools)' : bridge.state === 'connected' ? (bridge.readOnly ? 'Bridge read-only' : 'Bridge coding mode') : 'Bridge offline'} · {currentProvider === 'lmstudio' ? 'LM Studio' : 'Temu Borg'}</span>
         </div>
       </div>
