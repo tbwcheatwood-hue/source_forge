@@ -11,7 +11,7 @@ import {
 import { runAgentLoop } from '../src/main/services/agent/loop';
 import type { ActiveRun, AgentDeps } from '../src/main/services/agent/types';
 import { WorkspaceService } from '../src/main/services/files';
-import type { LlmMessage } from '../src/main/services/providers';
+import { validateChatRequest, type LlmMessage } from '../src/main/services/providers';
 import { estimateMessageTokens } from '../src/shared/tokens';
 import { makeSettings, makeWorkspace, silentEvents } from './helpers';
 
@@ -276,5 +276,31 @@ describe('Agent loop guards', { concurrency: 1 }, () => {
     for (const call of toolCalls) {
       assert.ok(answered.has(call.id), `tool_call ${call.id} has a stored result`);
     }
+  });
+
+  it('continues after a malformed tool call instead of refusing the next request', async (t) => {
+    const ctx = await setupLoop(t, { maxIterations: 2, maxToolCalls: 5 }, 1);
+    let chatCalls = 0;
+    ctx.deps.providers.chatStream = (async (_kind: string, _cfg: unknown, messages: LlmMessage[]) => {
+      chatCalls += 1;
+      assert.equal(validateChatRequest(messages, []), null, 'every request sent to the model must be valid');
+      if (chatCalls === 1) {
+        return { content: '', toolCalls: [{ id: 'bad', name: 'update_plan', arguments: '{bad' }], finishReason: 'tool_calls' };
+      }
+      return { content: 'done', toolCalls: [], finishReason: 'stop' };
+    }) as never;
+    ctx.fakeTools.normalizeToolCall = ((tc: { name: string; arguments: string }) => {
+      try {
+        return { name: tc.name, args: JSON.parse(tc.arguments) };
+      } catch {
+        return { error: 'Tool arguments were not valid JSON', code: 'MALFORMED_TOOL_CALL' };
+      }
+    }) as never;
+    await runAgentLoop('task_loop', ctx.deps, ctx.fakeTools as never, {} as never, ctx.run);
+    assert.equal(chatCalls, 2);
+    assert.equal(ctx.store.getTask('task_loop')?.state, 'completed');
+    const receipts = ctx.store.listReceipts('task_loop');
+    assert.equal(receipts[0]?.status, 'error');
+    assert.equal(validateChatRequest(ctx.store.getLlmMessages('task_loop') as unknown as LlmMessage[], []), null);
   });
 });

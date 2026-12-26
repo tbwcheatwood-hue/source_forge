@@ -1,6 +1,6 @@
 import { describe, test as it } from 'node:test';
 import assert from 'node:assert/strict';
-import { ProviderService, canonicalToolDefs, invalidToolDefs, validateChatRequest } from '../src/main/services/providers';
+import { ProviderService, canonicalToolDefs, invalidToolDefs, repairChatHistory, safeToolArguments, validateChatRequest, type LlmMessage } from '../src/main/services/providers';
 import { buildToolCatalog } from '../src/main/services/agent/toolCatalog';
 import type { AppSettings } from '../src/shared/contracts';
 
@@ -309,6 +309,20 @@ describe('ProviderService defaults', { concurrency: 1 }, () => {
     } finally {
       globalThis.fetch = realFetch;
     }
+  });
+
+  it('repairs malformed stored history so later requests stay valid', () => {
+    const messages: LlmMessage[] = [
+      { role: 'user', content: 'fix it' },
+      { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: '', arguments: '{bad' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '{"ok":false}' },
+    ];
+    assert.ok(repairChatHistory(messages));
+    assert.equal(validateChatRequest(messages, []), null);
+    assert.equal(messages[1].tool_calls?.[0].function.arguments, '{}');
+    assert.equal(messages[1].tool_calls?.[0].function.name, 'unknown_tool');
+    assert.equal(safeToolArguments('{"path":"a.ts"}'), '{"path":"a.ts"}');
+    assert.equal(safeToolArguments('[1,2]'), '{}');
   });
 
   it('drops invalid tool definitions individually and validates the Build catalog', () => {

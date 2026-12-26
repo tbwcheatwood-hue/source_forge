@@ -7,7 +7,7 @@ import { estimateTokens } from '../../../shared/tokens';
 import type { Store } from '../../db';
 import { clamp, killGroup, newId, nowIso, redactSecrets } from '../../util';
 import { isProtectedRel, type GitService, type WorkspaceService } from '../files';
-import { canonicalToolDefs, type LlmMessage, type LlmTool, type ProviderService, type StreamResult } from '../providers';
+import { canonicalToolDefs, safeToolArguments, type LlmMessage, type LlmTool, type ProviderService, type StreamResult } from '../providers';
 import { loadProjectConfig } from '../projectConfig';
 import { isStrictlyReadOnlyCommand, parseSimpleCommand } from './approvals';
 import { buildStableSystemPrefix, sharedToolDef } from './context';
@@ -622,7 +622,13 @@ export class SubagentManager {
           break;
         }
 
-        const assistantToolCalls = toolCalls.map((tc) => ({ id: tc.id, type: 'function' as const, function: { name: tc.name, arguments: tc.arguments } }));
+        const usedIds = new Set<string>();
+        for (const m of messages) for (const call of m.tool_calls ?? []) if (call?.id) usedIds.add(call.id);
+        for (const tc of toolCalls) {
+          if (!tc.id || usedIds.has(tc.id)) tc.id = newId('call');
+          usedIds.add(tc.id);
+        }
+        const assistantToolCalls = toolCalls.map((tc) => ({ id: tc.id, type: 'function' as const, function: { name: tc.name || 'unknown_tool', arguments: safeToolArguments(tc.arguments) } }));
         messages.push({ role: 'assistant', content: text || null, tool_calls: assistantToolCalls });
         const actions: string[] = [];
         const allowedNames = new Set(role === 'verifier' ? VERIFIER_TOOL_NAMES : SCOUT_TOOL_NAMES);

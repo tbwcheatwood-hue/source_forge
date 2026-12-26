@@ -132,6 +132,40 @@ export interface LlmToolCall {
   arguments: string;
 }
 
+/** Return a JSON-object string safe for assistant tool-call history. */
+export function safeToolArguments(raw: unknown): string {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (text === '') return '{}';
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return text;
+  } catch {
+    // fall through to an empty object
+  }
+  return '{}';
+}
+
+/** Repair legacy stored histories so one malformed model call does not block every later request. */
+export function repairChatHistory(messages: LlmMessage[]): boolean {
+  let changed = false;
+  for (const m of messages) {
+    if (m.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
+    for (const tc of m.tool_calls) {
+      if (!tc || !tc.function) continue;
+      if (!tc.function.name) {
+        tc.function.name = 'unknown_tool';
+        changed = true;
+      }
+      const fixed = safeToolArguments(tc.function.arguments);
+      if (tc.function.arguments !== fixed) {
+        tc.function.arguments = fixed;
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
 export interface StreamResult {
   content: string;
   toolCalls: LlmToolCall[];

@@ -2,7 +2,7 @@ import type { MemoryEntry, TaskSummary, ToolReceipt } from '../../../shared/cont
 import { estimateMessageTokens, estimateToolTokens } from '../../../shared/tokens';
 import { newId, nowIso, redactSecrets, sha256 } from '../../util';
 import { captureTurnCheckpoint } from '../checkpoints';
-import type { LlmMessage } from '../providers';
+import { repairChatHistory, safeToolArguments, type LlmMessage } from '../providers';
 import type { ApprovalCoordinator } from './approvals';
 import { buildSystemPrompt, compactLlmMessages, pruneMessages, shouldCompact } from './context';
 import { RunInterrupted, type ActiveRun, type AgentDeps, type ToolContext } from './types';
@@ -67,6 +67,7 @@ export async function runAgentLoop(
     if (messages[messages.length - 1]?.role === 'assistant') {
       messages.push({ role: 'user', content: '[Operator resumed the paused task. Continue from the current state. Do not repeat work that already has a recorded tool result.]' });
     }
+    repairChatHistory(messages);
     store.setLlmMessages(taskId, messages);
 
     const t0 = Date.now();
@@ -182,9 +183,18 @@ export async function runAgentLoop(
         content = streamResult.content;
         if (uiMessageCreated) store.updateMessage(uiMessageId, content);
       }
+      // Keep history valid even when a local model sends malformed arguments, an empty name, or a reused call id.
+      if (toolCalls.length) {
+        const usedIds = new Set<string>();
+        for (const m of messages) for (const call of m.tool_calls ?? []) if (call?.id) usedIds.add(call.id);
+        for (const tc of toolCalls) {
+          if (!tc.id || usedIds.has(tc.id)) tc.id = newId('call');
+          usedIds.add(tc.id);
+        }
+      }
       const assistantLlm: LlmMessage = { role: 'assistant', content: content || null };
       if (toolCalls.length) {
-        assistantLlm.tool_calls = toolCalls.map((tc) => ({ id: tc.id, type: 'function' as const, function: { name: tc.name, arguments: tc.arguments } }));
+        assistantLlm.tool_calls = toolCalls.map((tc) => ({ id: tc.id, type: 'function' as const, function: { name: tc.name || 'unknown_tool', arguments: safeToolArguments(tc.arguments) } }));
       }
       messages.push(assistantLlm);
       store.setLlmMessages(taskId, messages);
