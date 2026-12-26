@@ -99,10 +99,6 @@ export function useController() {
 
   const dismissToast = useCallback((id: string) => setToasts((prev) => prev.filter((t) => t.id !== id)), []);
 
-  useEffect(() => {
-    document.documentElement.dataset.theme = settings.appearance.theme;
-  }, [settings.appearance.theme]);
-
   const mergeCap = useCallback((cap: ModelCapabilities) => {
     setCaps((prev) => [cap, ...prev.filter((c) => !(c.provider === cap.provider && c.model === cap.model))]);
   }, []);

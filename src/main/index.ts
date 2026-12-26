@@ -71,7 +71,7 @@ function sanitizeSettings(input: AppSettings): AppSettings {
   s.agent.maxMinutes = clamp(Number(s.agent.maxMinutes), 1, 60);
   s.agent.maxToolCalls = clamp(Number(s.agent.maxToolCalls), 1, 100);
   s.agent.maxOutputTokens = clamp(Number(s.agent.maxOutputTokens), 256, 16384);
-  s.appearance.theme = s.appearance.theme === 'light' ? 'light' : 'dark';
+  s.appearance.theme = s.appearance.theme === 'light' ? 'light' : s.appearance.theme === 'system' ? 'system' : 'dark';
   s.visionEnabled = Boolean(s.visionEnabled);
   s.onboardingComplete = Boolean(s.onboardingComplete);
   return s;

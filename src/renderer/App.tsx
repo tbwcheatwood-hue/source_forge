@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Code2, GitCompareArrows, Globe2, Terminal as TerminalIcon } from 'lucide-react';
+import { CheckCircle2, Code2, FlaskConical, GitCompareArrows, Globe2, LoaderCircle, Pencil, RefreshCw, Terminal as TerminalIcon, Trash2 } from 'lucide-react';
 import { TopBar } from './components/TopBar';
 import { WorkspaceSidebar, Rail } from './components/Sidebar';
 import { PreviewPanel } from './components/PreviewPanel';
@@ -9,7 +9,9 @@ import { TerminalPanel } from './components/TerminalPanel';
 import { ConversationPanel } from './components/ConversationPanel';
 import { useController, type Controller, type MainTab } from './state/useController';
 
-import type { Workspace } from '../shared/contracts';
+import type { AppSettings, MemoryEntry, ProviderConfig, ProviderKind, Workspace } from '../shared/contracts';
+import { providerLabel, SUPPORTED_OPERATIONS } from '../shared/defaults';
+import { capLabel, cleanError } from './lib';
 
 interface AppProps {
   controller: Controller;
@@ -28,22 +30,21 @@ export function App({ controller }: AppProps) {
   const { toast, openFile, createEntry, renameEntry, deleteEntry, attachActiveFile, attachImage, rollbackPatch, retryBridge, addMemory, updateMemory, removeMemory, resolveApproval, runProject, stopPreview } = controller.actions;
 
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const theme = settings.appearance?.theme ?? 'dark';
+  const themeMode = settings.appearance?.theme ?? 'dark';
+  const [systemDark, setSystemDark] = useState(() => (typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)').matches : true));
+  const theme: 'dark' | 'light' = themeMode === 'system' ? (systemDark ? 'dark' : 'light') : themeMode;
 
   useEffect(() => {
     if (typeof document !== 'undefined') document.documentElement.dataset.theme = theme;
-  }, [settings.appearance?.theme]);
+  }, [theme]);
 
   useEffect(() => {
-    if (theme !== 'system') return;
-    const handleNativeThemeChange = () => {
-      const html = document.documentElement;
-      if (html) html.dataset.theme = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-    };
-    const mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
-    if (mq) mq.addEventListener('change', handleNativeThemeChange);
-    return () => { if (mq) mq.removeEventListener('change', handleNativeThemeChange); };
-  }, [settings.appearance?.theme]);
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleNativeThemeChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener('change', handleNativeThemeChange);
+    return () => mq.removeEventListener('change', handleNativeThemeChange);
+  }, []);
 
   useEffect(() => {
     if (!workspace) return;
@@ -132,13 +133,127 @@ export function App({ controller }: AppProps) {
 async function reloadAllDirtyTabs() {
 }
 
+const MEMORY_KINDS: MemoryEntry['kind'][] = ['note', 'decision', 'pattern', 'command', 'fix', 'limitation', 'rule'];
+
+type ProviderDraft = ProviderConfig;
+
+function stripSecret(cfg: ProviderDraft, previous: ProviderConfig): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    baseUrl: cfg.baseUrl.trim(),
+    model: cfg.model.trim(),
+    contextTokens: Number(cfg.contextTokens),
+    temperature: Number(cfg.temperature),
+    supportsVision: Boolean(cfg.supportsVision),
+  };
+  // '***' means the main process holds a saved key. Keep it unless the operator types a new one.
+  if (cfg.apiKey !== '***' && cfg.apiKey !== previous.apiKey) out.apiKey = cfg.apiKey;
+  return out;
+}
+
 function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => void }) {
-  const { appearance } = ctrl.settings;
-  const settingsTab = ctrl.settingsTab;
-  const setSettingsTab = ctrl.setters.setSettingsTab;
+  const { settingsTab, providerStatuses, models, providerBusy, probeRunning, bridge, toolchains, memory, workspace, appVersion, dataDir, caps } = ctrl;
+  const { setSettingsTab } = ctrl.setters;
+  const { updateSettings, refreshProvider, probeSelectedModel, retryBridge, addMemory, updateMemory, removeMemory, toast } = ctrl.actions;
+  const [draft, setDraft] = useState<AppSettings>(() => JSON.parse(JSON.stringify(ctrl.settings)) as AppSettings);
+  const [providerKind, setProviderKind] = useState<ProviderKind>(ctrl.currentProvider);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [memForm, setMemForm] = useState<{ id: string | null; kind: MemoryEntry['kind']; title: string; content: string }>({ id: null, kind: 'note', title: '', content: '' });
+
+  useEffect(() => {
+    if (!dirty) setDraft(JSON.parse(JSON.stringify(ctrl.settings)) as AppSettings);
+  }, [ctrl.settings, dirty]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  useEffect(() => {
+    if (settingsTab === 'models' && !dirty) void refreshProvider(providerKind);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settingsTab, providerKind]);
+
+  const mutate = (fn: (next: AppSettings) => void) => {
+    setDraft((prev) => {
+      const next = JSON.parse(JSON.stringify(prev)) as AppSettings;
+      fn(next);
+      return next;
+    });
+    setDirty(true);
+  };
+
+  const save = async (silent = false): Promise<AppSettings | null> => {
+    setSaving(true);
+    try {
+      const patch: Record<string, unknown> = {
+        provider: draft.provider,
+        providers: {
+          lmstudio: stripSecret(draft.providers.lmstudio, ctrl.settings.providers.lmstudio),
+          temuborg: stripSecret(draft.providers.temuborg, ctrl.settings.providers.temuborg),
+        },
+        bridge: { ...draft.bridge, allowedOperations: [...draft.bridge.allowedOperations] },
+        agent: { ...draft.agent },
+        appearance: { ...draft.appearance },
+        visionEnabled: Boolean(draft.visionEnabled),
+      };
+      const next = await updateSettings(patch);
+      setDraft(JSON.parse(JSON.stringify(next)) as AppSettings);
+      setDirty(false);
+      if (!silent) toast('success', 'Settings saved.');
+      // updateSettings already refreshes the active provider; refresh any other provider whose connection fields changed.
+      for (const kind of ['lmstudio', 'temuborg'] as ProviderKind[]) {
+        if (kind === next.provider) continue;
+        const a = ctrl.settings.providers[kind];
+        const b = draft.providers[kind];
+        if (a.baseUrl !== b.baseUrl.trim() || a.apiKey !== (b.apiKey === '***' ? a.apiKey : b.apiKey) || a.model !== b.model.trim()) {
+          await refreshProvider(kind, b.model.trim() || undefined);
+        }
+      }
+      return next;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const testAndRefresh = async (kind: ProviderKind) => {
+    const saved = dirty ? await save(true) : ctrl.settings;
+    if (!saved) return;
+    await refreshProvider(kind, saved.providers[kind].model.trim() || undefined);
+  };
+
+  const testModel = async (kind: ProviderKind) => {
+    if (!draft.providers[kind].model.trim()) { toast('warning', 'Select a model first.'); return; }
+    const saved = dirty ? await save(true) : ctrl.settings;
+    if (!saved) return;
+    await probeSelectedModel(kind, saved.providers[kind].model.trim());
+  };
+
+  const submitMemory = async () => {
+    const title = memForm.title.trim();
+    const content = memForm.content.trim();
+    if (!title || !content) { toast('warning', 'Memory needs a title and content.'); return; }
+    if (memForm.id) await updateMemory(memForm.id, { kind: memForm.kind, title, content });
+    else await addMemory({ kind: memForm.kind, title, content });
+    setMemForm({ id: null, kind: 'note', title: '', content: '' });
+  };
+
+  const cfg = draft.providers[providerKind];
+  const status = providerStatuses[providerKind];
+  const busy = providerBusy[providerKind];
+  const modelList = models[providerKind] ?? [];
+  const modelIds = Array.from(new Set([...(cfg.model ? [cfg.model] : []), ...modelList.map((m) => m.id)]));
+  const cap = caps.find((c) => c.provider === providerKind && c.model === cfg.model);
+  const activeCapLabel = capLabel(caps.find((c) => c.provider === draft.provider && c.model === draft.providers[draft.provider].model));
+  const bridgeOk = bridge.state === 'connected';
+
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Settings">
-      <div className="modal">
+    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Settings" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className="modal settings-modal">
         <header className="modal-head">
           <h2>Settings</h2>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">×</button>
@@ -149,33 +264,321 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
           ))}
         </nav>
         <div className="modal-body">
-          {settingsTab === 'appearance' && (
-            <section>
-              <h3>Appearance</h3>
-              <label className="field"><span>Theme</span>
-                <select value={appearance.theme} onChange={(e) => void ctrl.actions.updateSettings({ appearance: { theme: e.target.value as 'dark' | 'light' | 'system' } })}>
-                  <option value="dark">Dark</option>
-                  <option value="light">Light</option>
-                  <option value="system">System</option>
-                </select>
-              </label>
-            </section>
-          )}
-          {settingsTab === 'about' && (
-            <section>
-              <h3>About</h3>
-              <p className="mono small">Source Forge v1.0.0</p>
-              <p className="small">Local-first desktop coding studio.</p>
-            </section>
-          )}
           {settingsTab === 'models' && (
-            <section>
-              <h3>Models</h3>
-              <p className="small muted">Configure in the Settings panel. Provider probe is available there too.</p>
-            </section>
+            <div className="settings-section">
+              <div className="provider-switch" role="tablist" aria-label="Provider">
+                {(['lmstudio', 'temuborg'] as ProviderKind[]).map((kind) => (
+                  <button key={kind} type="button" role="tab" aria-selected={providerKind === kind} className={`provider-tab ${providerKind === kind ? 'active' : ''}`} onClick={() => setProviderKind(kind)}>
+                    {providerLabel(kind)}
+                    {draft.provider === kind && <span className="mini-tag good">active</span>}
+                  </button>
+                ))}
+              </div>
+              <div className="settings-card">
+                <div className="settings-status">
+                  <span className={`dot ${busy ? 'warn' : status?.ok ? 'ok' : 'off'}`} />
+                  <strong>{providerLabel(providerKind)}</strong>
+                  <span>{busy ? 'Checking…' : status ? (status.ok ? 'Connected' : status.reachable ? 'Endpoint reachable, error' : 'Offline') : 'Not checked'}</span>
+                  {status?.endpoint && <span className="mono muted">{status.endpoint}</span>}
+                  {status?.latencyMs !== null && status?.latencyMs !== undefined && <span className="muted">{status.latencyMs} ms</span>}
+                </div>
+                {status?.error && <div className="form-error">{status.error}</div>}
+                {status?.detail && !status.error && <div className="settings-note">{status.detail}</div>}
+                <label className="field-col">
+                  <span>Endpoint URL</span>
+                  <input className="mono" type="text" value={cfg.baseUrl} spellCheck={false} placeholder="http://127.0.0.1:1234/v1" onChange={(e) => mutate((d) => { d.providers[providerKind].baseUrl = e.target.value; })} />
+                </label>
+                <label className="field-col">
+                  <span>API key</span>
+                  <input type="password" value={cfg.apiKey} autoComplete="off" placeholder={ctrl.settings.providers[providerKind].apiKey === '***' ? 'Key saved — type to replace' : 'Optional for local endpoints'} onChange={(e) => mutate((d) => { d.providers[providerKind].apiKey = e.target.value; })} />
+                </label>
+                <label className="field-col">
+                  <span>Model</span>
+                  <select value={cfg.model} onChange={(e) => mutate((d) => { d.providers[providerKind].model = e.target.value; })}>
+                    <option value="">Select a model…</option>
+                    {modelIds.map((id) => {
+                      const info = modelList.find((m) => m.id === id);
+                      return <option key={id} value={id}>{id}{info?.state ? ` (${info.state})` : ''}{info?.type === 'vlm' ? ' · vision' : ''}</option>;
+                    })}
+                  </select>
+                </label>
+                {!busy && modelList.length === 0 && (
+                  <div className="settings-note">
+                    {status?.error ? 'The model list could not be loaded. Fix the endpoint or start the server, then press Refresh models.' : 'No models were listed by this endpoint yet. Load a model or press Refresh models.'}
+                  </div>
+                )}
+                <div className="settings-actions">
+                  <button type="button" className="btn btn-small btn-secondary" disabled={saving || busy} onClick={() => void testAndRefresh(providerKind)}>
+                    <RefreshCw size={14} className={busy ? 'spin' : ''} /> Refresh models
+                  </button>
+                  <button type="button" className="btn btn-small btn-secondary" disabled={saving || probeRunning || !cfg.model} onClick={() => void testModel(providerKind)}>
+                    {probeRunning ? <LoaderCircle size={14} className="spin" /> : <FlaskConical size={14} />} {probeRunning ? 'Testing model…' : 'Test selected model'}
+                  </button>
+                  {draft.provider !== providerKind && (
+                    <button type="button" className="btn btn-small btn-primary" onClick={() => mutate((d) => { d.provider = providerKind; })}>Use as active provider</button>
+                  )}
+                </div>
+              </div>
+              <div className="settings-card">
+                <h4>Model options</h4>
+                <div className="settings-grid-2">
+                  <label className="field-col">
+                    <span>Temperature (0 – 1.5)</span>
+                    <input type="number" min={0} max={1.5} step={0.1} value={cfg.temperature} onChange={(e) => mutate((d) => { d.providers[providerKind].temperature = Number(e.target.value); })} />
+                  </label>
+                  <label className="field-col">
+                    <span>Context tokens (2048 – 131072)</span>
+                    <input type="number" min={2048} max={131072} step={1024} value={cfg.contextTokens} onChange={(e) => mutate((d) => { d.providers[providerKind].contextTokens = Number(e.target.value); })} />
+                  </label>
+                </div>
+                <label className="check-row">
+                  <input type="checkbox" checked={cfg.supportsVision} onChange={(e) => mutate((d) => { d.providers[providerKind].supportsVision = e.target.checked; })} />
+                  <span>This model accepts images (vision). Vision is used only if the global vision setting is on.</span>
+                </label>
+                {cap && (
+                  <div className="cap-summary">
+                    <span className={`cap-chip ${cap.checked && cap.completionOk && cap.toolCallOk && cap.toolRoundTripOk ? 'good' : cap.checked ? 'warn' : ''}`}>{capLabel(cap)}</span>
+                    {cap.verifiedAt && <span className="muted small">Tested {new Date(cap.verifiedAt).toLocaleString()}</span>}
+                    {cap.steps.length > 0 && (
+                      <ul className="cap-steps">
+                        {cap.steps.map((s, i) => (
+                          <li key={i} className={s.ok ? 'ok' : 'err'}><span>{s.ok ? '✓' : '✕'} {s.name}</span><span className="muted">{s.detail}</span></li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {settingsTab === 'bridge' && (
+            <div className="settings-section">
+              <div className="settings-card">
+                <div className="settings-status">
+                  <span className={`dot ${bridgeOk ? 'ok' : bridge.state === 'connecting' ? 'warn' : 'off'}`} />
+                  <strong>Tim's MCP Bridge</strong>
+                  <span>{bridge.state === 'connected' ? (bridge.readOnly ? 'Connected · read-only' : 'Connected · write allowed') : bridge.state === 'connecting' ? 'Connecting…' : bridge.state === 'error' ? 'Error' : 'Offline'}</span>
+                </div>
+                {bridge.error && <div className="form-error">{bridge.error}</div>}
+                <dl className="info-grid">
+                  <dt>Server</dt><dd>{bridge.serverName ?? '—'}{bridge.serverVersion ? ` v${bridge.serverVersion}` : ''}</dd>
+                  <dt>Protocol</dt><dd className="mono">{bridge.protocolVersion ?? '—'}</dd>
+                  <dt>Tools</dt><dd>{bridge.toolCount}{bridge.writeTools.length > 0 ? ` · ${bridge.writeTools.length} write` : ''}</dd>
+                  <dt>Coding mode</dt><dd>{bridge.codingMode === null ? '—' : bridge.codingMode ? 'On' : 'Off'}{bridge.killSwitch ? ' · kill switch engaged' : ''}</dd>
+                  <dt>Sandbox</dt><dd>{bridge.sandbox ?? '—'}</dd>
+                  <dt>Checked</dt><dd>{bridge.checkedAt ? new Date(bridge.checkedAt).toLocaleTimeString() : '—'}</dd>
+                </dl>
+                <div className="settings-actions">
+                  <button type="button" className="btn btn-small btn-secondary" onClick={() => void retryBridge()} disabled={!workspace || bridge.state === 'connecting'}>
+                    <RefreshCw size={14} className={bridge.state === 'connecting' ? 'spin' : ''} /> Reconnect
+                  </button>
+                  {!workspace && <span className="muted small">Open a project to connect the Bridge.</span>}
+                </div>
+                {bridge.writeTools.length > 0 && (
+                  <div className="settings-note">Write tools reported by the Bridge: <span className="mono">{bridge.writeTools.join(', ')}</span></div>
+                )}
+              </div>
+              <div className="settings-card">
+                <h4>Bridge connection</h4>
+                <label className="field-col">
+                  <span>Bridge command</span>
+                  <input className="mono" type="text" value={draft.bridge.command} spellCheck={false} placeholder="~/.local/bin/tim-mcp-bridge" onChange={(e) => mutate((d) => { d.bridge.command = e.target.value; })} />
+                </label>
+                <label className="check-row">
+                  <input type="checkbox" checked={draft.bridge.writeEnabled} onChange={(e) => mutate((d) => { d.bridge.writeEnabled = e.target.checked; })} />
+                  <span>Allow Bridge write tools. File edits and checks still pause for your approval.</span>
+                </label>
+                <div>
+                  <div className="field-label">Allowed project operations</div>
+                  <div className="ops-grid">
+                    {SUPPORTED_OPERATIONS.map((op) => (
+                      <label key={op} className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={draft.bridge.allowedOperations.includes(op)}
+                          onChange={(e) => mutate((d) => {
+                            const set = new Set(d.bridge.allowedOperations);
+                            if (e.target.checked) set.add(op); else set.delete(op);
+                            d.bridge.allowedOperations = Array.from(set);
+                          })}
+                        />
+                        <span className="mono">{op}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+                <div className="settings-note">Bridge changes reconnect automatically when you save.</div>
+              </div>
+            </div>
+          )}
+
+          {settingsTab === 'permissions' && (
+            <div className="settings-section">
+              <div className="settings-card">
+                <h4>Approval rules</h4>
+                <ul className="rule-list">
+                  <li>Every agent file write asks for your approval with the exact diff first.</li>
+                  <li>Every check or command the agent asks the Bridge to run asks for your approval with the exact command.</li>
+                  <li>The agent never gets an unrestricted remote shell. Terminal tabs are shells that only you type into.</li>
+                  <li>Rollback restores only the files of one patch, and only when they still match its after-hashes.</li>
+                  <li>If Source Forge stops while a tool call is running, it marks the task “outcome unknown” and does not retry on its own.</li>
+                </ul>
+              </div>
+              <div className="settings-card">
+                <h4>Current capabilities</h4>
+                <dl className="info-grid">
+                  <dt>Provider</dt><dd>{providerLabel(draft.provider)} · {draft.providers[draft.provider].model || 'no model selected'}</dd>
+                  <dt>Model tools</dt><dd>{activeCapLabel}{activeCapLabel === 'Tools verified' ? '' : ' (Build mode stays off until a probe verifies tool use)'}</dd>
+                  <dt>Bridge access</dt><dd>{bridgeOk ? (bridge.readOnly ? 'Read-only' : 'Write enabled, every action needs approval') : 'Not connected'}</dd>
+                  <dt>Allowed operations</dt><dd className="mono">{draft.bridge.allowedOperations.length ? draft.bridge.allowedOperations.join(', ') : 'none'}</dd>
+                  <dt>Vision</dt><dd>{draft.visionEnabled ? 'Images can be attached when the model supports vision' : 'Images are never sent'}</dd>
+                </dl>
+              </div>
+            </div>
+          )}
+
+          {settingsTab === 'memory' && (
+            <div className="settings-section">
+              {!workspace ? (
+                <div className="settings-note">Open a project to manage its memory entries.</div>
+              ) : (
+                <>
+                  <div className="settings-card">
+                    <h4>{memForm.id ? 'Edit memory entry' : 'Add memory entry'}</h4>
+                    <div className="settings-grid-2">
+                      <label className="field-col">
+                        <span>Kind</span>
+                        <select value={memForm.kind} onChange={(e) => setMemForm({ ...memForm, kind: e.target.value as MemoryEntry['kind'] })}>
+                          {MEMORY_KINDS.map((k) => <option key={k} value={k}>{k}</option>)}
+                        </select>
+                      </label>
+                      <label className="field-col">
+                        <span>Title</span>
+                        <input type="text" value={memForm.title} onChange={(e) => setMemForm({ ...memForm, title: e.target.value })} placeholder="Short title" />
+                      </label>
+                    </div>
+                    <label className="field-col">
+                      <span>Content</span>
+                      <textarea rows={3} value={memForm.content} onChange={(e) => setMemForm({ ...memForm, content: e.target.value })} placeholder="Project fact, decision, command or rule the agent should know." />
+                    </label>
+                    <div className="settings-actions">
+                      <button type="button" className="btn btn-small btn-primary" onClick={() => void submitMemory()} disabled={!memForm.title.trim() || !memForm.content.trim()}>
+                        {memForm.id ? 'Save entry' : 'Add entry'}
+                      </button>
+                      {memForm.id && <button type="button" className="btn btn-small btn-secondary" onClick={() => setMemForm({ id: null, kind: 'note', title: '', content: '' })}>Cancel edit</button>}
+                    </div>
+                  </div>
+                  <div className="settings-card">
+                    <h4>Project memory ({memory.length})</h4>
+                    {memory.length === 0 && <div className="settings-note">No memory entries for this project yet.</div>}
+                    <div className="settings-list">
+                      {memory.map((m) => (
+                        <div key={m.id} className="settings-row">
+                          <span className="mini-tag">{m.kind}</span>
+                          <div className="settings-row-main">
+                            <div className="settings-row-title">{m.title}</div>
+                            <div className="settings-row-sub">{m.content}</div>
+                          </div>
+                          <button type="button" className="icon-btn small" title="Edit entry" onClick={() => setMemForm({ id: m.id, kind: m.kind, title: m.title, content: m.content })}><Pencil size={14} /></button>
+                          <button type="button" className="icon-btn small" title="Delete entry" onClick={() => void removeMemory(m.id)}><Trash2 size={14} /></button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
+          {settingsTab === 'toolchains' && (
+            <div className="settings-section">
+              <div className="settings-note">Detected by real version probes at startup. The Bridge still validates each project operation before it runs.</div>
+              <div className="settings-list">
+                {toolchains.map((tc) => (
+                  <div key={tc.id} className="settings-row">
+                    <span className={`dot ${tc.installed ? 'ok' : 'off'}`} />
+                    <div className="settings-row-main">
+                      <div className="settings-row-title">{tc.name}{tc.version ? <span className="muted small mono"> · {tc.version}</span> : null}</div>
+                      <div className="settings-row-sub">{tc.operations.join(', ')}</div>
+                    </div>
+                    <span className={`mini-tag ${tc.installed ? 'good' : ''}`}>{tc.installed ? 'Available' : 'Missing'}</span>
+                  </div>
+                ))}
+                {toolchains.length === 0 && <div className="settings-note">No toolchain results were loaded.</div>}
+              </div>
+            </div>
+          )}
+
+          {settingsTab === 'appearance' && (
+            <div className="settings-section">
+              <div className="settings-card">
+                <h4>Appearance</h4>
+                <label className="field-col">
+                  <span>Theme</span>
+                  <select value={draft.appearance.theme} onChange={(e) => mutate((d) => { d.appearance.theme = e.target.value as AppSettings['appearance']['theme']; })}>
+                    <option value="dark">Dark</option>
+                    <option value="light">Light</option>
+                    <option value="system">System</option>
+                  </select>
+                </label>
+                <label className="check-row">
+                  <input type="checkbox" checked={draft.visionEnabled} onChange={(e) => mutate((d) => { d.visionEnabled = e.target.checked; })} />
+                  <span>Allow image attachments. Images are sent only when this is on and the selected model reports vision support.</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {settingsTab === 'limits' && (
+            <div className="settings-section">
+              <div className="settings-card">
+                <h4>Agent limits</h4>
+                <div className="settings-grid-2">
+                  <label className="field-col">
+                    <span>Max iterations (1 – 30)</span>
+                    <input type="number" min={1} max={30} value={draft.agent.maxIterations} onChange={(e) => mutate((d) => { d.agent.maxIterations = Number(e.target.value); })} />
+                  </label>
+                  <label className="field-col">
+                    <span>Max minutes (1 – 60)</span>
+                    <input type="number" min={1} max={60} value={draft.agent.maxMinutes} onChange={(e) => mutate((d) => { d.agent.maxMinutes = Number(e.target.value); })} />
+                  </label>
+                  <label className="field-col">
+                    <span>Max tool calls (1 – 100)</span>
+                    <input type="number" min={1} max={100} value={draft.agent.maxToolCalls} onChange={(e) => mutate((d) => { d.agent.maxToolCalls = Number(e.target.value); })} />
+                  </label>
+                  <label className="field-col">
+                    <span>Max output tokens (256 – 16384)</span>
+                    <input type="number" min={256} max={16384} step={256} value={draft.agent.maxOutputTokens} onChange={(e) => mutate((d) => { d.agent.maxOutputTokens = Number(e.target.value); })} />
+                  </label>
+                </div>
+                <div className="settings-note">These limits bound each agent task. Out-of-range values are clamped when saved.</div>
+              </div>
+            </div>
+          )}
+
+          {settingsTab === 'about' && (
+            <div className="settings-section">
+              <div className="settings-card">
+                <h4>About Source Forge</h4>
+                <dl className="info-grid">
+                  <dt>Version</dt><dd className="mono">v{appVersion}</dd>
+                  <dt>Description</dt><dd>Local-first desktop coding studio. Connects to LM Studio or Temu Borg for inference and to Tim's MCP Bridge for project tools.</dd>
+                  <dt>Data folder</dt><dd className="mono">{dataDir || '—'}</dd>
+                  <dt>Active provider</dt><dd>{providerLabel(draft.provider)}</dd>
+                  <dt>Project</dt><dd>{workspace ? `${workspace.name} · ${workspace.path}` : 'none'}</dd>
+                </dl>
+              </div>
+            </div>
           )}
         </div>
-        <footer className="modal-foot"><button type="button" className="btn btn-secondary" onClick={onClose}>Close</button></footer>
+        <footer className="modal-foot settings-foot">
+          <span className="settings-foot-note">{dirty ? 'Unsaved changes' : 'All changes saved'}</span>
+          <button type="button" className="btn btn-secondary" onClick={onClose}>Close</button>
+          <button type="button" className="btn btn-primary" disabled={!dirty || saving} onClick={() => void save()}>
+            {saving ? <LoaderCircle size={14} className="spin" /> : <CheckCircle2 size={14} />} {saving ? 'Saving…' : 'Save changes'}
+          </button>
+        </footer>
       </div>
     </div>
   );
