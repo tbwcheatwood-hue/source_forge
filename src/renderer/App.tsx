@@ -1,19 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
+import { Code2, GitCompareArrows, Globe2, Terminal as TerminalIcon } from 'lucide-react';
 import { TopBar } from './components/TopBar';
 import { WorkspaceSidebar, Rail } from './components/Sidebar';
-import { BrandMark } from './components/Brand';
 import { PreviewPanel } from './components/PreviewPanel';
 import { CodePanel } from './components/CodePanel';
 import { ChangesPanel } from './components/ChangesPanel';
 import { TerminalPanel } from './components/TerminalPanel';
 import { ConversationPanel } from './components/ConversationPanel';
-import { useController, type Controller } from './state/useController';
+import { useController, type Controller, type MainTab } from './state/useController';
 
 import type { Workspace } from '../shared/contracts';
 
 interface AppProps {
   controller: Controller;
 }
+
+const MAIN_TABS: { id: MainTab; label: string; Icon: typeof Globe2 }[] = [
+  { id: 'preview', label: 'Preview', Icon: Globe2 },
+  { id: 'code', label: 'Code', Icon: Code2 },
+  { id: 'changes', label: 'Changes', Icon: GitCompareArrows },
+  { id: 'terminal', label: 'Terminal', Icon: TerminalIcon },
+];
 
 export function App({ controller }: AppProps) {
   const { settings, workspace, tab, activeFile, pendingReveal, preview, previewCommands, previewCommandIndex, changes, gitStatus, memory, bridge, toasts, settingsOpen, onboardingOpen, newProjectOpen, runningTask, hasPendingApproval } = controller;
@@ -57,17 +64,48 @@ export function App({ controller }: AppProps) {
     toast('info', `Bridge: ${bridge.serverName ?? 'connected'} · ${bridge.toolCount} tools · ${bridge.readOnly ? 'read-only' : 'write allowed'}`);
   }, [bridge.state, bridge.serverName, bridge.toolCount, bridge.readOnly, toast]);
 
+  const dirtyCount = controller.openTabs.filter((t) => t.dirty).length;
+  const bridgeDot = bridge.state === 'connected' ? '' : bridge.state === 'connecting' ? 'warn' : 'off';
+
   return (
-    <div className="app-shell" ref={rootRef}>
+    <div className="app" ref={rootRef}>
       <TopBar ctrl={controller} zen={false} onToggleZen={() => {}} />
-      <WorkspaceSidebar ctrl={controller} focusSignal={0} />
-      <Rail ctrl={controller} sidebarCollapsed={false} onToggleSidebar={() => {}} onQuickSearch={() => {}} />
-      <PreviewPanel ctrl={controller} active={tab === 'preview'} />
-      <CodePanel ctrl={controller} active={tab === 'code'} theme={theme} />
-      <ChangesPanel ctrl={controller} active={tab === 'changes'} />
-      <TerminalPanel ctrl={controller} active={tab === 'terminal'} theme={theme} />
-      <ConversationPanel ctrl={controller} />
-      <BrandMark size={14} />
+      <div className="workbench">
+        <Rail ctrl={controller} sidebarCollapsed={false} onToggleSidebar={() => {}} onQuickSearch={() => {}} />
+        <WorkspaceSidebar ctrl={controller} focusSignal={0} />
+        <main className="main">
+          <nav className="tabs" role="tablist" aria-label="Main panels">
+            {MAIN_TABS.map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={tab === id}
+                className={`tab ${tab === id ? 'active' : ''}`}
+                onClick={() => setTab(id)}
+              >
+                <Icon size={14} />{label}
+                {id === 'code' && dirtyCount > 0 && <span className="tab-badge warn">{dirtyCount}</span>}
+              </button>
+            ))}
+          </nav>
+          <div className="main-body">
+            <section className={`panel ${tab === 'preview' ? 'active' : 'inactive'}`} role="tabpanel" aria-label="Preview">
+              <PreviewPanel ctrl={controller} active={tab === 'preview'} />
+            </section>
+            <section className={`panel ${tab === 'code' ? 'active' : 'inactive'}`} role="tabpanel" aria-label="Code">
+              <CodePanel ctrl={controller} active={tab === 'code'} theme={theme} />
+            </section>
+            <section className={`panel ${tab === 'changes' ? 'active' : 'inactive'}`} role="tabpanel" aria-label="Changes">
+              <ChangesPanel ctrl={controller} active={tab === 'changes'} />
+            </section>
+            <section className={`panel ${tab === 'terminal' ? 'active' : 'inactive'}`} role="tabpanel" aria-label="Terminal">
+              <TerminalPanel ctrl={controller} active={tab === 'terminal'} theme={theme} />
+            </section>
+          </div>
+        </main>
+        <ConversationPanel ctrl={controller} />
+      </div>
       <aside className="toast-stack" aria-live="polite" aria-atomic="true">
         {toasts.map((t) => (
           <div key={t.id} className={`toast toast-${t.level}`} role="alert">
@@ -80,10 +118,12 @@ export function App({ controller }: AppProps) {
       {onboardingOpen && <OnboardingModal ctrl={controller} onClose={() => setOnboardingOpen(false)} />}
       {newProjectOpen && <NewProjectModal ctrl={controller} onClose={() => setNewProjectOpen(false)} onCreate={(name, template) => { setNewProjectOpen(false); void controller.actions.createProject(name, workspace?.path ?? '', template); }} />}
       {hasPendingApproval && <ApprovalModal ctrl={controller} onDismiss={() => setPendingApproval(null)} onApprove={() => resolveApproval('approve')} onDeny={() => resolveApproval('deny')} />}
-      <div className="status-row">
-        <span className="status-item"><span className="status-dot" data-state={bridge.state} />Bridge {bridge.state === 'connected' ? 'connected' : bridge.state}</span>
-        <span className="status-item">Model {bridge.toolCount > 0 ? ' · tool-capable' : ''}</span>
-        <span className="status-item mono">{theme} · project {workspace ? workspace.name : 'none'}</span>
+      <div className="statusbar">
+        <div className="status-group">
+          <span className="status-item"><span className={`status-dot ${bridgeDot}`} />Bridge {bridge.state === 'connected' ? 'connected' : bridge.state}</span>
+          <span className="status-item">Model {controller.currentModel || 'none'}{bridge.toolCount > 0 ? ' · tool-capable' : ''}</span>
+        </div>
+        <span className="status-meta">{theme} · project {workspace ? workspace.name : 'none'}</span>
       </div>
     </div>
   );
