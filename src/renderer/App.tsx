@@ -1,5 +1,5 @@
 import { Component, useEffect, useState, type ReactNode } from 'react';
-import { CheckCircle2, Code2, FlaskConical, GitCompareArrows, Globe2, LoaderCircle, Pencil, RefreshCw, Terminal as TerminalIcon, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Code2, FlaskConical, GitCompareArrows, Globe2, LoaderCircle, Pencil, RefreshCw, Terminal as TerminalIcon, Trash2 } from 'lucide-react';
 import { TopBar } from './components/TopBar';
 import { WorkspaceSidebar, Rail } from './components/Sidebar';
 import { PreviewPanel } from './components/PreviewPanel';
@@ -138,7 +138,7 @@ export function App({ controller }: AppProps) {
       {settingsOpen && <SettingsModal ctrl={controller} onClose={() => setSettingsOpen(false)} />}
       {onboardingOpen && <OnboardingModal ctrl={controller} onClose={() => setOnboardingOpen(false)} />}
       {newProjectOpen && <NewProjectModal ctrl={controller} onClose={() => setNewProjectOpen(false)} onCreate={(name, template) => { setNewProjectOpen(false); void controller.actions.createProject(name, workspace?.path ?? '', template); }} />}
-      {hasPendingApproval && <ApprovalModal ctrl={controller} onDismiss={() => setPendingApproval(null)} onApprove={() => resolveApproval('approve')} onDeny={() => resolveApproval('deny')} />}
+      {hasPendingApproval && <ApprovalModal ctrl={controller} onDismiss={() => setPendingApproval(null)} onApprove={() => resolveApproval('approve')} onApproveSession={() => resolveApproval('approve', true)} onDeny={() => resolveApproval('deny')} />}
       <div className="statusbar">
         <div className="status-group">
           <span className="status-item"><span className={`status-dot ${bridgeDot}`} />Bridge {bridge.state === 'connected' ? 'connected' : bridge.state}</span>
@@ -189,9 +189,9 @@ function stripSecret(cfg: ProviderDraft, previous: ProviderConfig): Record<strin
 }
 
 function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => void }) {
-  const { settingsTab, providerStatuses, models, providerBusy, probeRunning, bridge, toolchains, memory, workspace, appVersion, dataDir, caps } = ctrl;
+  const { settingsTab, providerStatuses, models, providerBusy, probeRunning, bridge, toolchains, memory, workspace, appVersion, dataDir, caps, mcpControl, proposals } = ctrl;
   const { setSettingsTab } = ctrl.setters;
-  const { updateSettings, refreshProvider, probeSelectedModel, retryBridge, addMemory, updateMemory, removeMemory, toast } = ctrl.actions;
+  const { updateSettings, refreshProvider, probeSelectedModel, retryBridge, addMemory, updateMemory, removeMemory, toast, refreshMcpControl, toggleMcpTool, trustProjectMcp, acceptProposal, dismissProposal } = ctrl.actions;
   const [draft, setDraft] = useState<AppSettings>(() => JSON.parse(JSON.stringify(ctrl.settings)) as AppSettings);
   const [providerKind, setProviderKind] = useState<ProviderKind>(ctrl.currentProvider);
   const [dirty, setDirty] = useState(false);
@@ -205,8 +205,9 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
 
   useEffect(() => {
     if (settingsTab === 'models' && !dirty) void refreshProvider(providerKind);
+    if (settingsTab === 'bridge' && workspace) void refreshMcpControl();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [settingsTab, providerKind]);
+  }, [settingsTab, providerKind, workspace?.id]);
 
   const mutate = (fn: (next: AppSettings) => void) => {
     setDraft((prev) => {
@@ -446,6 +447,50 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
                 </div>
                 <div className="settings-note">Bridge changes reconnect automatically when you save.</div>
               </div>
+              {workspace && (
+                <div className="settings-card">
+                  <h4>MCP servers and tools</h4>
+                  <div className="settings-note">Disable MCP tools this project does not need. Disabled tools are hidden from the model and from search_tools. Settings apply to this project only.</div>
+                  {mcpControl?.config.needsTrust && (
+                    <div className="banner amber">
+                      <AlertTriangle size={15} />
+                      <div><strong>Workspace MCP config needs trust</strong><span>This project has a local MCP config with stdio servers. Trust it before the Bridge starts those servers.</span></div>
+                      <button type="button" className="btn btn-small btn-secondary" onClick={() => void trustProjectMcp()}>Trust config</button>
+                    </div>
+                  )}
+                  {mcpControl?.config.servers.length ? (
+                    <div className="settings-list">
+                      {mcpControl.config.servers.map((s) => (
+                        <div key={s.name} className="settings-row">
+                          <span className="mini-tag">{s.type}</span>
+                          <div className="settings-row-main">
+                            <div className="settings-row-title">{s.name}</div>
+                            <div className="settings-row-sub">Config source: {mcpControl.config.source} · {mcpControl.config.trusted ? 'trusted' : mcpControl.config.needsTrust ? 'not trusted yet' : 'no stdio servers'}</div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="settings-note">No MCP servers are listed in .mcp.json or the user MCP config.</div>
+                  )}
+                  {mcpControl && mcpControl.tools.length > 0 ? (
+                    <div className="settings-list">
+                      {mcpControl.tools.map((tool) => (
+                        <label key={tool.name} className="settings-row mcp-tool-row">
+                          <input type="checkbox" checked={tool.enabled} onChange={(e) => void toggleMcpTool(tool.name, e.target.checked)} />
+                          <div className="settings-row-main">
+                            <div className="settings-row-title mono">{tool.name}</div>
+                            <div className="settings-row-sub">{tool.description}</div>
+                          </div>
+                          <span className={`mini-tag ${tool.readOnly ? 'good' : ''}`}>{tool.readOnly ? 'read-only' : 'can change data'}</span>
+                        </label>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="settings-note">No Bridge MCP tools are connected right now. Reconnect the Bridge to list them.</div>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -480,6 +525,25 @@ function SettingsModal({ ctrl, onClose }: { ctrl: Controller; onClose: () => voi
                 <div className="settings-note">Open a project to manage its memory entries.</div>
               ) : (
                 <>
+                  {proposals.length > 0 && (
+                    <div className="settings-card">
+                      <h4>Memory suggestions ({proposals.length})</h4>
+                      <div className="settings-note">Suggested after completed tasks. Add one to project memory or dismiss it. Nothing is saved without your choice.</div>
+                      <div className="settings-list">
+                        {proposals.map((p) => (
+                          <div key={p.id} className="settings-row">
+                            <span className="mini-tag">{p.kind}</span>
+                            <div className="settings-row-main">
+                              <div className="settings-row-title">{p.title}</div>
+                              <div className="settings-row-sub">{p.content}</div>
+                            </div>
+                            <button type="button" className="btn btn-small btn-primary" onClick={() => void acceptProposal(p.id)}><CheckCircle2 size={13} /> Add</button>
+                            <button type="button" className="btn btn-small btn-secondary" onClick={() => void dismissProposal(p.id)}>Dismiss</button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   <div className="settings-card">
                     <h4>{memForm.id ? 'Edit memory entry' : 'Add memory entry'}</h4>
                     <div className="settings-grid-2">
@@ -738,7 +802,7 @@ function NewProjectModal({ ctrl, onClose, onCreate }: { ctrl: Controller; onClos
   );
 }
 
-function ApprovalModal({ ctrl, onDismiss, onApprove, onDeny }: { ctrl: Controller; onDismiss: () => void; onApprove: () => void; onDeny: () => void }) {
+function ApprovalModal({ ctrl, onDismiss, onApprove, onApproveSession, onDeny }: { ctrl: Controller; onDismiss: () => void; onApprove: () => void; onApproveSession: () => void; onDeny: () => void }) {
   const { pendingApproval, resolvingApproval } = ctrl;
   const dialogRef = useDialogFocus<HTMLDivElement>(onDismiss, Boolean(pendingApproval) && !resolvingApproval);
   if (!pendingApproval) return null;
@@ -757,6 +821,17 @@ function ApprovalModal({ ctrl, onDismiss, onApprove, onDeny }: { ctrl: Controlle
         </div>
         <footer className="modal-foot">
           <button type="button" className="btn btn-secondary" onClick={onDeny} disabled={resolvingApproval}>Deny</button>
+          {pendingApproval.kind !== 'elicitation' && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={onApproveSession}
+              disabled={resolvingApproval}
+              title={pendingApproval.command ? 'Allow this exact command for the rest of this app session' : 'Allow edits to this exact path for the rest of this app session'}
+            >
+              Allow for this session
+            </button>
+          )}
           <button type="button" className="btn btn-primary" onClick={onApprove} disabled={resolvingApproval}>Approve and run</button>
         </footer>
       </div>

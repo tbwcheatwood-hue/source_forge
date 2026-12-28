@@ -1,6 +1,6 @@
 import { diffLines } from 'diff';
 import type {
-  ApprovalRequest, TaskSummary, ToolReceipt,
+  ApprovalRequest, TaskSummary, ToolReceipt, Workspace,
 } from '../../shared/contracts';
 import { argsHash, findSuspiciousText, newId, nowIso, redactSecrets, sha256, summarizeResult } from '../util';
 import { FileLockedError, isProtectedRel, type WorkspaceService } from '../files';
@@ -13,7 +13,7 @@ import { isStrictlyReadOnlyCommand, pathMatchesWriteDirs, resolveApprovalRules, 
 import { ALLOWED_OPERATIONS, compressCommandOutput, saveRawOutput, sharedToolDef } from './context';
 import { clampSteps, type SubagentManager } from './subagents';
 import { buildToolCatalog } from './toolCatalog';
-import type { AgentDeps, ToolContext, ToolOutcome } from './types';
+import type { ActiveRun, AgentDeps, ToolContext, ToolOutcome } from './types';
 
 type ToolDeps = Pick<AgentDeps, 'store' | 'bridge' | 'files' | 'getSettings' | 'emit'>;
 
@@ -67,6 +67,15 @@ export class ToolExecutor {
     }
   }
 
+  private disabledMcpTools(workspaceId: string): Set<string> {
+    const list = this.deps.store.getJsonMeta<string[]>(`mcp-disabled:${workspaceId}`, []);
+    return new Set(Array.isArray(list) ? list.map(String) : []);
+  }
+
+  isMcpToolEnabled(workspaceId: string, name: string): boolean {
+    return !this.disabledMcpTools(workspaceId).has(name);
+  }
+
   /** True when a tool call can change the workspace or start a shell check. */
   mayMutateTool(task: TaskSummary, name: string): boolean {
     if (name === 'write_file' || name === 'search_replace' || name === 'run_check') return true;
@@ -88,8 +97,10 @@ export class ToolExecutor {
     }
     // Activated MCP tools are exposed only while they remain in the bounded LRU and still exist.
     this.refreshMcpIndex(task);
+    const disabledMcp = this.disabledMcpTools(task.workspaceId);
     for (const mcpName of this.mcpIndex.active(task.id)) {
       if (!this.isActMode(task) && isMutatingMcpTool(mcpName)) continue;
+      if (disabledMcp.has(mcpName)) continue;
       if (!this.mcpIndex.get(task.workspaceId, mcpName)) continue;
       if (!names.includes(mcpName)) names.push(mcpName);
     }
@@ -101,8 +112,9 @@ export class ToolExecutor {
     const names = new Set(this.availableToolNames(task, toolsEnabled));
     const base = buildToolCatalog(this.deps.getSettings(), { subagents: names.has('run_subagent') })
       .filter((def) => names.has(def.function.name));
+    const disabledMcp = this.disabledMcpTools(task.workspaceId);
     const activeMcp = this.mcpIndex.active(task.id)
-      .filter((name) => names.has(name))
+      .filter((name) => names.has(name) && !disabledMcp.has(name))
       .map((name) => this.mcpIndex.toolDef(task.workspaceId, name))
       .filter((d): d is NonNullable<typeof d> => Boolean(d));
     return [...base, ...activeMcp];
@@ -150,6 +162,7 @@ export class ToolExecutor {
     if (!allowedNames.has(name)) {
       const known = ['list_files', 'read_file', 'search_text', 'run_subagent', 'update_plan', 'write_file', 'search_replace', 'run_check', 'search_tools', 'load_skill'];
       if (this.mcpIndex.get(task.workspaceId, name)) {
+        if (this.disabledMcpTools(task.workspaceId).has(name)) return { ok: false, error: `MCP tool ${name} is disabled for this project in Settings > Bridge. Nothing was executed.` };
         return { ok: false, error: `MCP tool ${name} is not active. Call search_tools first${!this.isActMode(task) && isMutatingMcpTool(name) ? ' (mutating MCP tools are hidden in read-only modes)' : ''}.` };
       }
       return { ok: false, error: known.includes(name) ? `Tool ${name} is not available in ${task.mode} mode or under the current Bridge policy.` : `Unknown tool: ${name}.` };
@@ -276,6 +289,9 @@ export class ToolExecutor {
     }
     // Activated MCP tools use the indexed schema; the Bridge validates arguments.
     if (this.mcpIndex.get(task.workspaceId, name)) {
+      if (this.disabledMcpTools(task.workspaceId).has(name)) {
+        return { ok: false, error: `MCP tool ${name} is disabled for this project in Settings > Bridge.` };
+      }
       if (!this.isActMode(task) && isMutatingMcpTool(name)) {
         return { ok: false, error: `PLAN_MODE_READ_ONLY: MCP tool ${name} is disabled while Plan mode is active.` };
       }
@@ -426,11 +442,12 @@ export class ToolExecutor {
       return { ok: false, result: { ok: false, error: { code: 'BRIDGE_READ_ONLY', message: 'Bridge write access is off. Nothing was changed. The operator must enable writes in Settings > Bridge.' } }, summary: 'Blocked: Bridge is read-only' };
     }
     if (status.killSwitch) return { ok: false, result: { ok: false, error: { code: 'KILL_SWITCH', message: 'Bridge kill switch is engaged.' } }, summary: 'Blocked: kill switch' };
-    const path = String(args.path);
+    let path = String(args.path);
     const content = String(args.content);
     const summary = String(args.summary ?? '');
     try {
       const target = files.resolveInWorkspace(ctx.workspace, path);
+      path = target.rel;
       const lock = files.isPathLocked(ctx.workspace.id, target.rel);
       if (lock) return { ok: false, result: { ok: false, error: { code: 'FILE_LOCKED', message: `FILE_LOCKED: ${lock} is locked by the user` } }, summary: `File locked: ${lock}` };
     } catch (err) {
@@ -462,7 +479,8 @@ export class ToolExecutor {
     const approvalArgs = { path, content_sha256: sha256(content), expected_sha256: baseSha, summary, preview_patch_id: preview.patch_id };
     const hash = argsHash('write_file', approvalArgs, `${ctx.workspace.id}:ide_patch_apply`);
     const rules = resolveApprovalRules(store, ctx.workspace);
-    const autoApproved = pathMatchesWriteDirs(path, rules.autoApproveWriteDirs);
+    const sessionKey = `write:${path}`;
+    const autoApproved = pathMatchesWriteDirs(path, rules.autoApproveWriteDirs) || this.approvals.isSessionAllowed(ctx.workspace.id, sessionKey);
     const approval: ApprovalRequest = {
       id: newId('appr'), taskId: ctx.task.id, toolCallId: ctx.receipt.toolCallId, kind: 'bridge_write', toolName: 'write_file', bridgeTool: 'ide_patch_apply',
       argumentsJson: JSON.stringify({ path, content, summary, expected_sha256: baseSha, preview_patch_id: preview.patch_id }),
@@ -472,7 +490,7 @@ export class ToolExecutor {
     };
     let approved = autoApproved;
     if (!autoApproved) {
-      approved = await this.approvals.requestApproval({ taskId: ctx.task.id, receipt: ctx.receipt, approval, run: ctx.run });
+      approved = await this.approvals.requestApproval({ taskId: ctx.task.id, receipt: ctx.receipt, approval, run: ctx.run, sessionKey });
     }
     if (!approved) {
       const cancelled = Boolean(ctx.run.stopReason);
@@ -518,7 +536,7 @@ export class ToolExecutor {
         files: [patchFile], source: 'agent', status: 'applied', stale: false, createdAt: nowIso(), appliedAt, undoneAt: null,
       });
       const changed = new Set(store.listWorkspacePatches(ctx.workspace.id).filter((p) => p.status === 'applied').flatMap((p) => p.files.map((f) => f.path)));
-      store.updateTask(ctx.task.id, { filesChanged: changed.size, verified: null });
+      store.updateTask(ctx.task.id, { filesChanged: changed.size, verified: null, verification: null });
       emit({ type: 'changes:update', workspaceId: ctx.workspace.id });
       emit({ type: 'file:changed', workspaceId: ctx.workspace.id, paths: [path] });
       let diagnosticsBlock = '';
@@ -549,8 +567,8 @@ export class ToolExecutor {
     }
   }
 
-  private async executeCheckTool(ctx: ToolContext, args: Record<string, unknown>): Promise<ToolOutcome> {
-    if (!this.isActMode(ctx.task)) {
+  private async executeCheckTool(ctx: ToolContext, args: Record<string, unknown>, preApproved = false): Promise<ToolOutcome> {
+    if (!preApproved && !this.isActMode(ctx.task)) {
       return { ok: false, result: { ok: false, error: { code: 'PLAN_MODE_READ_ONLY', message: 'PLAN_MODE_READ_ONLY: run_check is disabled while Plan mode is active. Switch to Act to run checks.' } }, summary: 'Blocked: Plan mode' };
     }
     const { store, bridge, getSettings } = this.deps;
@@ -584,10 +602,11 @@ export class ToolExecutor {
       };
     }
     const rules = resolveApprovalRules(store, ctx.workspace);
-    const autoApproved = rules.autoApproveReadOnlyShell && isStrictlyReadOnlyCommand(command);
+    const sessionKey = `exec:${command}`;
+    const autoApproved = preApproved || (rules.autoApproveReadOnlyShell && isStrictlyReadOnlyCommand(command)) || this.approvals.isSessionAllowed(ctx.workspace.id, sessionKey);
     let approved = autoApproved;
     if (!autoApproved) {
-      approved = await this.approvals.requestApproval({ taskId: ctx.task.id, receipt: ctx.receipt, approval, run: ctx.run });
+      approved = await this.approvals.requestApproval({ taskId: ctx.task.id, receipt: ctx.receipt, approval, run: ctx.run, sessionKey });
     }
     if (!approved) {
       const cancelled = Boolean(ctx.run.stopReason);
@@ -631,18 +650,25 @@ export class ToolExecutor {
       const rawOutputPath = saveRawOutput(ctx.receipt.id, rawCombined);
       const compressed = compressCommandOutput({ command, exitCode, stdout: stdoutFull, stderr: stderrFull, diagnostics, rawOutputPath });
       store.updateTask(ctx.task.id, { state: 'executing' });
+      const summary = `${preApproved ? 'Operator check · ' : autoApproved ? 'Auto-approved · ' : ''}${operation} ${ok ? 'passed' : 'failed'} · exit ${exitCode ?? '—'}${diagnostics.length ? ` · ${diagnostics.length} diagnostics` : ''}`;
+      store.updateTask(ctx.task.id, {
+        verification: {
+          operation, command, status: ok ? 'passed' : 'failed', exitCode, checkedAt: nowIso(), summary,
+          output: redactSecrets(compressed).slice(0, 12000), source: preApproved ? 'operator' : 'agent',
+        },
+      });
       const modelResult = {
-        ok, operation, run_id: result.run_id, status: result.status, outcome: result.outcome, exit_code: exitCode,
+        ok, operation, command, run_id: result.run_id, status: result.status, outcome: result.outcome, exit_code: exitCode,
         timed_out: Boolean(result.timed_out), cancelled: Boolean(result.cancelled), duration_ms: result.duration_ms,
         diagnostics: diagnostics.slice(0, 20), output: compressed, raw_output_path: rawOutputPath,
         message: ok
-          ? `${operation} passed with exit code 0.${autoApproved ? ' (Auto-approved by workspace rule: read-only shell command.)' : ''}`
+          ? `${operation} passed with exit code 0.${autoApproved && !preApproved ? ' (Auto-approved by workspace rule or session approval.)' : ''}`
           : `${operation} did not pass (outcome=${result.outcome ?? 'unknown'}, exit=${exitCode ?? 'none'}). Read the output and diagnose the cause before changing code.`,
       };
       return {
         ok, result: modelResult,
-        summary: `${autoApproved ? 'Auto-approved · ' : ''}${operation} ${ok ? 'passed' : 'failed'} · exit ${exitCode ?? '—'}${diagnostics.length ? ` · ${diagnostics.length} diagnostics` : ''}`,
-        exitCode, stdout: stdoutFull.slice(-30000), stderr: stderrFull.slice(-30000), rawOutputPath,
+        summary,
+        exitCode, stdout: stdoutFull.slice(-30000), stderr: stderrFull.slice(-30000), rawOutputPath, command,
       };
     } catch (err) {
       store.updateTask(ctx.task.id, { state: 'executing' });
@@ -698,7 +724,8 @@ export class ToolExecutor {
     const approvalArgs = { path, edits, summary, expected_sha256: expectedSha };
     const hash = argsHash('search_replace', approvalArgs, `${ctx.workspace.id}:local_edit`);
     const rules = resolveApprovalRules(store, ctx.workspace);
-    const autoApproved = pathMatchesWriteDirs(path, rules.autoApproveWriteDirs);
+    const sessionKey = `write:${path}`;
+    const autoApproved = pathMatchesWriteDirs(path, rules.autoApproveWriteDirs) || this.approvals.isSessionAllowed(ctx.workspace.id, sessionKey);
     const approval: ApprovalRequest = {
       id: newId('appr'), taskId: ctx.task.id, toolCallId: ctx.receipt.toolCallId, kind: 'bridge_write', toolName: 'search_replace', bridgeTool: null,
       argumentsJson: JSON.stringify({ path, edits, summary, expected_sha256: expectedSha }), argsHash: hash,
@@ -707,7 +734,7 @@ export class ToolExecutor {
       createdAt: nowIso(), decidedAt: null, status: 'pending',
     };
     let approved = autoApproved;
-    if (!autoApproved) approved = await this.approvals.requestApproval({ taskId: ctx.task.id, receipt: ctx.receipt, approval, run: ctx.run });
+    if (!autoApproved) approved = await this.approvals.requestApproval({ taskId: ctx.task.id, receipt: ctx.receipt, approval, run: ctx.run, sessionKey });
     if (!approved) {
       const cancelled = Boolean(ctx.run.stopReason);
       store.updateReceipt(ctx.receipt.id, { status: 'denied' });
@@ -739,7 +766,7 @@ export class ToolExecutor {
         source: 'agent', status: 'applied', stale: false, createdAt: nowIso(), appliedAt: nowIso(), undoneAt: null,
       });
       const changed = new Set(store.listWorkspacePatches(ctx.workspace.id).filter((p) => p.status === 'applied').flatMap((p) => p.files.map((f) => f.path)));
-      store.updateTask(ctx.task.id, { filesChanged: changed.size, verified: null });
+      store.updateTask(ctx.task.id, { filesChanged: changed.size, verified: null, verification: null });
       emit({ type: 'changes:update', workspaceId: ctx.workspace.id });
       emit({ type: 'file:changed', workspaceId: ctx.workspace.id, paths: [path] });
       let diagnosticsBlock = '';
@@ -776,11 +803,13 @@ export class ToolExecutor {
     this.refreshMcpIndex(ctx.task);
     const query = String(args.query ?? '');
     const limit = args.limit === undefined ? 5 : Number(args.limit);
+    const disabledMcp = this.disabledMcpTools(ctx.workspace.id);
     let matches = this.mcpIndex.search(ctx.workspace.id, query, limit);
+    matches = matches.filter((m) => !disabledMcp.has(m.name));
     if (!this.isActMode(ctx.task)) matches = matches.filter((m) => !isMutatingMcpTool(m.name));
     const names = matches.map((m) => m.name);
     if (names.length) this.mcpIndex.activate(ctx.task.id, names);
-    const activated = this.mcpIndex.active(ctx.task.id).filter((n) => this.isActMode(ctx.task) || !isMutatingMcpTool(n));
+    const activated = this.mcpIndex.active(ctx.task.id).filter((n) => !disabledMcp.has(n) && (this.isActMode(ctx.task) || !isMutatingMcpTool(n)));
     return {
       ok: true,
       result: {
@@ -823,6 +852,9 @@ export class ToolExecutor {
   }
 
   private async executeMcpTool(ctx: ToolContext, name: string, args: Record<string, unknown>): Promise<ToolOutcome> {
+    if (!this.isMcpToolEnabled(ctx.workspace.id, name)) {
+      return { ok: false, result: { ok: false, error: { code: 'MCP_TOOL_DISABLED', message: `MCP tool ${name} is disabled for this project in Settings > Bridge.` } }, summary: `MCP tool disabled: ${name}` };
+    }
     if (!this.isActMode(ctx.task) && isMutatingMcpTool(name)) {
       return { ok: false, result: { ok: false, error: { code: 'PLAN_MODE_READ_ONLY', message: `PLAN_MODE_READ_ONLY: ${name} is disabled while Plan mode is active.` } }, summary: 'Blocked: Plan mode' };
     }
@@ -837,6 +869,32 @@ export class ToolExecutor {
       const message = err instanceof Error ? err.message : String(err);
       return { ok: false, result: { ok: false, error: { code: 'MCP_TOOL_FAILED', message } }, summary: `MCP tool failed: ${message.slice(0, 100)}` };
     }
+  }
+
+  /** Run one operator-requested verification check for the task gate without starting a model turn. */
+  async runOperatorCheck(task: TaskSummary, workspace: Workspace, operation: string, run: ActiveRun): Promise<{ outcome: ToolOutcome; receipt: ToolReceipt }> {
+    const { store } = this.deps;
+    if (!ALLOWED_OPERATIONS.has(operation) || !this.deps.getSettings().bridge.allowedOperations.includes(operation)) {
+      throw new Error(`The operator has not allowed the ${operation} check in Settings > Bridge.`);
+    }
+    const startedAt = nowIso();
+    const argsJson = JSON.stringify({ operation });
+    const receipt: ToolReceipt = {
+      id: newId('rcpt'), taskId: task.id, toolCallId: newId('call'), toolName: 'run_check', bridgeTool: 'build_run',
+      argsJson, argsHash: sha256(`run_check\n${argsJson}`), resultJson: null, summary: '', status: 'running', risk: 'execute',
+      approvalId: null, suspicious: false, startedAt, finishedAt: null, durationMs: null, exitCode: null, stdout: null, stderr: null,
+    };
+    store.createReceipt(receipt);
+    const ctx: ToolContext = { task: store.getTask(task.id) ?? task, workspace, receipt, run };
+    const outcome = await this.executeCheckTool(ctx, { operation }, true);
+    store.updateReceipt(receipt.id, {
+      status: outcome.ok ? 'ok' : 'error', summary: outcome.summary.slice(0, 300),
+      resultJson: redactSecrets(JSON.stringify(outcome.result ?? { ok: outcome.ok })).slice(0, 200_000),
+      finishedAt: nowIso(), durationMs: Date.now() - new Date(startedAt).getTime(),
+      exitCode: outcome.exitCode ?? null, stdout: outcome.stdout ? outcome.stdout.slice(-30_000) : null,
+      stderr: outcome.stderr ? outcome.stderr.slice(-30_000) : null, rawOutputPath: outcome.rawOutputPath ?? null,
+    });
+    return { outcome, receipt: { ...receipt, status: outcome.ok ? 'ok' : 'error' } };
   }
 
   async executeTool(ctx: ToolContext, name: string, args: Record<string, unknown>, toolsEnabled: boolean): Promise<ToolOutcome> {

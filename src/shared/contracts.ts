@@ -240,6 +240,37 @@ export interface GitCommit {
   date: string;
 }
 
+export interface GitBranches {
+  available: boolean;
+  current: string | null;
+  branches: string[];
+  error?: string;
+}
+
+export interface GitOperationResult {
+  ok: boolean;
+  message: string;
+  status: GitStatus | null;
+}
+
+export interface VerificationGate {
+  operation: string;
+  command: string | null;
+  source: 'config' | 'auto' | 'none';
+  reason: string;
+}
+
+export interface VerificationRecord {
+  operation: string;
+  command: string | null;
+  status: 'passed' | 'failed';
+  exitCode: number | null;
+  checkedAt: string;
+  summary: string;
+  output: string;
+  source: 'agent' | 'operator';
+}
+
 export interface FileContent {
   path: string;
   content: string;
@@ -469,6 +500,23 @@ export interface TaskDetail {
   turnCheckpoints: TurnCheckpoint[];
   subagentRuns: SubagentRun[];
   plan: string[];
+  verification: VerificationRecord | null;
+}
+
+export interface TaskSearchMatch {
+  type: 'goal' | 'message' | 'approval' | 'receipt';
+  text: string;
+  at: string;
+}
+
+export interface TaskSearchResult {
+  task: TaskSummary;
+  matches: TaskSearchMatch[];
+}
+
+export interface TaskExport {
+  filename: string;
+  markdown: string;
 }
 
 export interface RewindResult {
@@ -537,7 +585,9 @@ export interface AppEvent {
     | 'subagent:step'
     | 'subagent:complete'
     | 'subagent:error'
-    | 'subagent:cancel';
+    | 'subagent:cancel'
+    | 'context:update'
+    | 'capabilities:update';
   taskId?: string;
   workspaceId?: string;
   detail?: TaskDetail;
@@ -573,6 +623,11 @@ export interface AppEvent {
   structuredResult?: SubagentStructuredResult;
   rawTokensUsed?: number;
   error?: string;
+  capability?: ModelCapabilities;
+  contextUsedTokens?: number;
+  contextWindowTokens?: number;
+  contextMaxOutputTokens?: number;
+  contextIteration?: number;
 }
 
 export interface PreviewSession {
@@ -614,6 +669,33 @@ export interface MemoryEntry {
   provenance: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface MemoryProposal {
+  id: string;
+  workspaceId: string;
+  taskId: string | null;
+  kind: MemoryEntry['kind'];
+  title: string;
+  content: string;
+  provenance: string;
+  status: 'pending' | 'accepted' | 'dismissed';
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export interface McpToolState {
+  name: string;
+  description: string;
+  server: string;
+  readOnly: boolean;
+  enabled: boolean;
+}
+
+export interface McpControl {
+  config: McpWorkspaceConfig;
+  tools: McpToolState[];
+  disabled: string[];
 }
 
 export interface ToolchainInfo {
@@ -671,6 +753,7 @@ export interface SourceForgeApi {
     openWorkspace(path: string): Promise<Workspace>;
     closeWorkspace(): Promise<void>;
     openPreviewWindow(url: string): Promise<boolean>;
+    saveTextFile(defaultName: string, content: string): Promise<string | null>;
     windowControl(action: 'minimize' | 'maximize' | 'close'): void;
   };
   settings: {
@@ -693,9 +776,19 @@ export interface SourceForgeApi {
     gitStatus(workspaceId: string): Promise<GitStatus>;
     gitDiff(workspaceId: string, path?: string): Promise<string>;
     gitLog(workspaceId: string): Promise<GitCommit[]>;
+    gitBranches(workspaceId: string): Promise<GitBranches>;
+    gitStage(workspaceId: string, paths: string[]): Promise<GitOperationResult>;
+    gitUnstage(workspaceId: string, paths: string[]): Promise<GitOperationResult>;
+    gitCommit(workspaceId: string, message: string): Promise<GitOperationResult>;
+    gitDiscard(workspaceId: string, path: string): Promise<GitOperationResult>;
+    gitCreateBranch(workspaceId: string, name: string): Promise<GitOperationResult>;
+    gitCheckoutBranch(workspaceId: string, name: string): Promise<GitOperationResult>;
+    verificationGate(workspaceId: string): Promise<VerificationGate>;
     previewCommands(workspaceId: string): Promise<PreviewCommand[]>;
     mcpConfig(workspaceId: string): Promise<McpWorkspaceConfig>;
     trustMcp(workspaceId: string): Promise<McpWorkspaceConfig>;
+    mcpControl(workspaceId: string): Promise<McpControl>;
+    setMcpToolEnabled(workspaceId: string, name: string, enabled: boolean): Promise<McpControl>;
     skills(workspaceId: string): Promise<SkillSummary[]>;
     approvalRules(workspaceId: string): Promise<ApprovalRules>;
     updateApprovalRules(workspaceId: string, patch: Partial<ApprovalRules>): Promise<ApprovalRules>;
@@ -719,12 +812,15 @@ export interface SourceForgeApi {
     stop(taskId: string): Promise<void>;
     pause(taskId: string): Promise<void>;
     resume(taskId: string): Promise<void>;
-    resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny' }): Promise<void>;
+    resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny'; rememberForSession?: boolean }): Promise<void>;
     reconcile(taskId: string, action: 'continue' | 'cancel'): Promise<TaskDetail>;
     remove(taskId: string): Promise<void>;
     compact(taskId: string): Promise<TaskDetail>;
     setAgentMode(taskId: string, mode: AgentMode): Promise<TaskSummary>;
     rewind(taskId: string, turnId: string, scope?: RewindScope): Promise<RewindResult>;
+    verify(taskId: string, operation?: string): Promise<TaskDetail>;
+    search(workspaceId: string, query: string): Promise<TaskSearchResult[]>;
+    export(taskId: string): Promise<TaskExport>;
   };
   changes: {
     list(workspaceId: string): Promise<PatchRecord[]>;
@@ -749,6 +845,9 @@ export interface SourceForgeApi {
     add(input: MemoryInput): Promise<MemoryEntry>;
     update(id: string, patch: { title?: string; content?: string; kind?: MemoryEntry['kind'] }): Promise<MemoryEntry>;
     remove(id: string): Promise<void>;
+    listProposals(workspaceId: string): Promise<MemoryProposal[]>;
+    acceptProposal(id: string): Promise<MemoryProposal>;
+    dismissProposal(id: string): Promise<MemoryProposal>;
   };
   onEvent(listener: (event: AppEvent) => void): () => void;
 }

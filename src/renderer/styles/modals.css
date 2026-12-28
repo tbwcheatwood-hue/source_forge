@@ -178,3 +178,6 @@
 .app .modal-foot .btn-primary { background: var(--accent) !important; }
 .app .modal-foot .btn-primary:hover:not(:disabled) { background: #2563eb !important; }
 
+
+.mcp-tool-row { cursor: pointer; }
+.mcp-tool-row input { accent-color: var(--accent); }

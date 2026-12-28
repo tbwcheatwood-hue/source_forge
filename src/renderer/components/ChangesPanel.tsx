@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, CheckCircle2, ChevronRight, CircleDot, FileDiff, GitBranch, GitCommitHorizontal, History, LoaderCircle, RefreshCw, RotateCcw, ShieldAlert, SlidersHorizontal, XCircle,
+  AlertTriangle, Check, CheckCircle2, ChevronRight, CircleDot, FileDiff, GitBranch, GitCommitHorizontal, History, LoaderCircle, Plus, RefreshCw, RotateCcw, ShieldAlert, SlidersHorizontal, Undo2, XCircle,
 } from 'lucide-react';
 import { computeDiff } from '../../shared/diffHunks';
 import type { ApprovalRequest, GitCommit, GitStatus, PatchRecord } from '../../shared/contracts';
@@ -21,7 +21,7 @@ interface ListItem {
 
 export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boolean }) {
   const { changes, gitStatus, detail, workspace, rollingBack, rollbackNotice, approvalRules } = ctrl;
-  const { rollbackPatch, refreshWorkspaceTree, applyHunks, updateApprovalRules, toast } = ctrl.actions;
+  const { rollbackPatch, refreshWorkspaceTree, applyHunks, updateApprovalRules, toast, gitStageFiles, gitCommitChanges, gitDiscardFile, createGitBranch, checkoutGitBranch } = ctrl.actions;
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [fileIndex, setFileIndex] = useState(0);
   const [confirmUndo, setConfirmUndo] = useState<string | null>(null);
@@ -34,6 +34,11 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
   const [newDir, setNewDir] = useState('');
   const [hunkBusy, setHunkBusy] = useState(false);
   const [hunkDecisions, setHunkDecisions] = useState<Record<string, Record<number, 'accept' | 'reject'>>>({});
+  const [branches, setBranches] = useState<string[]>([]);
+  const [branchInput, setBranchInput] = useState('');
+  const [commitMessage, setCommitMessage] = useState('');
+  const [gitBusy, setGitBusy] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState<string | null>(null);
   const commitsGate = useRef(createLatestOnly()).current;
   const api = ctrl.api;
 
@@ -87,12 +92,15 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
   useEffect(() => {
     setFileIndex(0);
     setConfirmUndo(null);
+    setConfirmDiscard(null);
   }, [selectedKey]);
 
   const selected = items.find((i) => i.key === selectedKey) ?? null;
   const selectedPatch: PatchRecord | null = selected?.kind === 'patch' ? changes.find((p) => `patch:${p.id}` === selected.key) ?? null : null;
   const selectedProposal: ApprovalRequest | null = selected?.kind === 'proposal' ? proposals.find((p) => `proposal:${p.id}` === selected.key) ?? null : null;
   const selectedGitPath = selected?.kind === 'git' ? selected.title : null;
+  const selectedGitEntry = selectedGitPath ? gitStatus?.files.find((f) => f.path === selectedGitPath) ?? null : null;
+  const stagedCount = gitStatus?.available ? gitStatus.files.filter((f) => f.staged).length : 0;
 
   useEffect(() => {
     if (!selectedGitPath || !workspace) {
@@ -124,14 +132,75 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
       .finally(() => { if (commitsGate.isCurrent(request)) setCommitsLoading(false); });
   };
 
+  const loadBranches = () => {
+    if (!workspace || !gitStatus?.available) {
+      setBranches([]);
+      return;
+    }
+    api.workspace.gitBranches(workspace.id)
+      .then((list) => { if (list.available) setBranches(list.branches); })
+      .catch(() => undefined);
+  };
+
   useEffect(() => {
-    if (active) loadCommits();
+    if (active) {
+      loadCommits();
+      loadBranches();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, workspace?.id, gitStatus?.available]);
 
   const refresh = async () => {
     await refreshWorkspaceTree();
     loadCommits();
+    loadBranches();
+  };
+
+  const runGitAction = async (fn: () => Promise<unknown>) => {
+    setGitBusy(true);
+    try {
+      await fn();
+      loadCommits();
+      loadBranches();
+    } finally {
+      setGitBusy(false);
+    }
+  };
+
+  const doCreateBranch = async () => {
+    const name = branchInput.trim();
+    if (!name) { toast('warning', 'Enter a branch name.'); return; }
+    await runGitAction(async () => {
+      const result = await createGitBranch(name);
+      if (result?.ok) setBranchInput('');
+    });
+  };
+
+  const doCheckoutBranch = async (name: string) => {
+    if (!name || name === gitStatus?.branch) return;
+    await runGitAction(async () => { await checkoutGitBranch(name); });
+  };
+
+  const doCommit = async () => {
+    const message = commitMessage.trim();
+    if (!message) { toast('warning', 'Enter a commit message.'); return; }
+    await runGitAction(async () => {
+      const result = await gitCommitChanges(message);
+      if (result?.ok) setCommitMessage('');
+    });
+  };
+
+  const stagePath = async (path: string, stage: boolean) => {
+    await runGitAction(async () => { await gitStageFiles([path], stage); });
+  };
+
+  const discardPath = async (path: string) => {
+    if (confirmDiscard !== path) {
+      setConfirmDiscard(path);
+      return;
+    }
+    setConfirmDiscard(null);
+    await runGitAction(async () => { await gitDiscardFile(path); });
   };
 
   const doRollback = async (patchId: string) => {
@@ -226,6 +295,52 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
               <button type="button" className="btn btn-small btn-secondary" onClick={() => void addWriteDir()}>Add</button>
             </div>
             <div className="settings-note">Rules are saved for this project. Writes still go through the Bridge diff preview.</div>
+          </div>
+        )}
+        {gitStatus?.available && (
+          <div className="git-actions-card">
+            <div className="git-action-row">
+              <GitBranch size={13} />
+              <select
+                className="input mono branch-select"
+                value={gitStatus.branch ?? ''}
+                disabled={gitBusy || branches.length === 0}
+                title="Switch branch"
+                aria-label="Switch Git branch"
+                onChange={(e) => void doCheckoutBranch(e.target.value)}
+              >
+                {!gitStatus.branch?.match(/\S/) && <option value="">detached</option>}
+                {gitStatus.branch && !branches.includes(gitStatus.branch) && <option value={gitStatus.branch}>{gitStatus.branch}</option>}
+                {branches.map((name) => <option key={name} value={name}>{name}</option>)}
+              </select>
+            </div>
+            <div className="git-action-row">
+              <input
+                className="input mono"
+                value={branchInput}
+                onChange={(e) => setBranchInput(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') void doCreateBranch(); }}
+                placeholder="New branch name"
+                aria-label="New branch name"
+                spellCheck={false}
+              />
+              <button type="button" className="btn btn-small btn-secondary" disabled={gitBusy || !branchInput.trim()} onClick={() => void doCreateBranch()}>
+                <Plus size={13} /> Branch
+              </button>
+            </div>
+            <div className="git-action-row commit-row">
+              <input
+                className="input"
+                value={commitMessage}
+                onChange={(e) => setCommitMessage(e.target.value)}
+                onKeyDown={(e) => { if (e.key === 'Enter') void doCommit(); }}
+                placeholder={stagedCount ? `Commit message (${stagedCount} staged)` : 'Stage files, then write a commit message'}
+                aria-label="Commit message"
+              />
+              <button type="button" className="btn btn-small btn-primary" disabled={gitBusy || !commitMessage.trim() || stagedCount === 0} onClick={() => void doCommit()} title={stagedCount ? 'Commit staged changes' : 'Stage at least one file first'}>
+                {gitBusy ? <LoaderCircle size={13} className="spin" /> : <Check size={13} />} Commit
+              </button>
+            </div>
           </div>
         )}
         <div className="changes-list-scroll">
@@ -393,11 +508,22 @@ export function ChangesPanel({ ctrl, active }: { ctrl: Controller; active: boole
             <div className="change-header">
               <div>
                 <div className="change-title-row"><h2 className="mono">{selectedGitPath}</h2><span className="badge gray">{selected?.badge}</span></div>
-                <div className="change-sub"><GitBranch size={13} /> Uncommitted working-tree change on {gitStatus?.branch ?? 'detached HEAD'}. This view is read-only; Source Forge never commits, pushes or discards Git changes silently.</div>
+                <div className="change-sub"><GitBranch size={13} /> Working-tree change on {gitStatus?.branch ?? 'detached HEAD'}. Stage, commit, switch branches or revert this file here. Source Forge never pushes or discards changes without your click.</div>
               </div>
+              {selectedGitEntry && (
+                <div className="git-file-actions">
+                  <button type="button" className="btn btn-small btn-secondary" disabled={gitBusy} onClick={() => void stagePath(selectedGitEntry.path, !selectedGitEntry.staged)}>
+                    {selectedGitEntry.staged ? <Undo2 size={13} /> : <Check size={13} />}
+                    {selectedGitEntry.staged ? 'Unstage' : 'Stage'}
+                  </button>
+                  <button type="button" className={`btn btn-small ${confirmDiscard === selectedGitEntry.path ? 'btn-danger' : 'btn-secondary'}`} disabled={gitBusy} onClick={() => void discardPath(selectedGitEntry.path)} title="Restore this file to the last commit (untracked files are removed)">
+                    <RotateCcw size={13} /> {confirmDiscard === selectedGitEntry.path ? 'Confirm revert' : 'Revert file'}
+                  </button>
+                </div>
+              )}
             </div>
-            <div className="rollback-note"><CircleDot size={13} /> Working-tree changes can include your own edits and applied agent patches. Use the Agent patches list above to attribute and undo a specific agent change.</div>
-            {gitDiffLoading ? <div className="diff-loading"><LoaderCircle size={16} className="spin" /> Reading git diff…</div> : <UnifiedDiff text={gitDiff} emptyLabel="Git returned no diff for this file (it may be binary or untracked without staged content)." />}
+            <div className="rollback-note"><CircleDot size={13} /> Working-tree changes can include your own edits and applied agent patches. Use the Agent patches list above to attribute and undo a specific agent change. Locked files cannot be reverted here.</div>
+            {gitDiffLoading ? <div className="diff-loading"><LoaderCircle size={16} className="spin" /> Reading git diff…</div> : <UnifiedDiff text={gitDiff} emptyLabel="Git returned no diff for this file (it may be binary or untracked. Stage an untracked file to see its diff)." />}
           </>
         )}
       </div>

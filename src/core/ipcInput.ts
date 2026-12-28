@@ -1,11 +1,11 @@
 import type { MemoryEntry } from '../shared/contracts';
 import { isRecord } from './settings';
 
-export function parseApprovalDecision(input: unknown): { approvalId: string; decision: 'approve' | 'deny' } | null {
+export function parseApprovalDecision(input: unknown): { approvalId: string; decision: 'approve' | 'deny'; rememberForSession?: boolean } | null {
   if (!isRecord(input)) return null;
   if (typeof input.approvalId !== 'string' || !input.approvalId.trim()) return null;
   if (input.decision !== 'approve' && input.decision !== 'deny') return null;
-  return { approvalId: input.approvalId, decision: input.decision };
+  return { approvalId: input.approvalId, decision: input.decision, ...(input.rememberForSession === true ? { rememberForSession: true } : {}) };
 }
 
 export function parseHunkDecisions(input: unknown): { patchId: string; path: string; decisions: ('accept' | 'reject')[] } | null {

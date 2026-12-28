@@ -70,10 +70,31 @@ export function defaultProjectsDir(): string {
 export function redactSecrets(text: string): string {
   if (!text) return text;
   return text
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED_AWS_KEY]')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[REDACTED_TOKEN]')
+    .replace(/\b(xox[abprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{12,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b/g, '[REDACTED_TOKEN]')
     .replace(/\b(sk|pk|rk)-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_KEY]')
     .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/-]{12,}=*/gi, '$1 [REDACTED_TOKEN]')
-    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,})\b/g, '[REDACTED_TOKEN]')
-    .replace(/(api[_-]?key|token|secret|password)(\s*[=:]\s*["']?)([^\s"'&,]{8,})/gi, '$1$2[REDACTED]');
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^\s/:@]+):([^\s/@]+)@/gi, '$1:[REDACTED]@')
+    .replace(/\b((?:[A-Z0-9_]*_)?(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|ACCESS_?KEY))\s*=\s*([^\s"'`]{6,})/gi, '$1=[REDACTED]')
+    .replace(/(api[_-]?key|token|secret|password)(\s*[=:]\s*["']?)([^\s"'&,]{6,})/gi, '$1$2[REDACTED]');
+}
+
+/** Redact every string inside a JSON-like value. Returns a deep copy. */
+export function redactSecretsDeep<T>(value: T): T {
+  if (typeof value === 'string') return redactSecrets(value) as T;
+  if (Array.isArray(value)) return value.map((item) => redactSecretsDeep(item)) as T;
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (/^(authorization|proxy-authorization|cookie|set-cookie)$/i.test(key) && typeof entry === 'string' && entry) out[key] = '[REDACTED]';
+      else out[key] = redactSecretsDeep(entry);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 const SUSPICIOUS_PATTERNS: RegExp[] = [

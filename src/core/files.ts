@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type {
-  Attachment, FileContent, GitCommit, GitStatus, ProjectTemplate, SearchResult, SymbolResult, TreeEntry, Workspace,
+  Attachment, FileContent, GitBranches, GitCommit, GitOperationResult, GitStatus, ProjectTemplate, SearchResult, SymbolResult, TreeEntry, Workspace,
 } from '../shared/contracts';
 import { cleanProjectName, gitEnv, isInside, newId, normalizeRel, nowIso, posixRel, sha256 } from './util';
 import { loadIgnorePaths } from './projectConfig';
@@ -473,6 +473,148 @@ export class GitService {
       });
     } catch {
       return [];
+    }
+  }
+
+  private safeGitPath(raw: string): string {
+    const rel = normalizeRel(String(raw ?? ''));
+    if (!rel || rel === '.' || rel.includes('\0')) throw new Error('A project-relative path is required.');
+    if (rel.startsWith('/') || /^[A-Za-z]:/.test(rel)) throw new Error('Use a project-relative path.');
+    if (rel.split('/').some((p) => p === '..')) throw new Error('Path traversal is not allowed.');
+    if (rel === '.git' || rel.startsWith('.git/')) throw new Error('Git metadata is protected.');
+    return rel;
+  }
+
+  private async hasRepo(workspace: Workspace): Promise<boolean> {
+    return existsSync(join(workspace.path, '.git'));
+  }
+
+  async branches(workspace: Workspace): Promise<GitBranches> {
+    if (!(await this.hasRepo(workspace))) return { available: false, current: null, branches: [], error: 'Not a Git repository' };
+    try {
+      const { stdout } = await this.git(workspace, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'], 5000);
+      const branches = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const current = await this.currentBranch(workspace);
+      return { available: true, current, branches };
+    } catch (err) {
+      return { available: false, current: null, branches: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private async result(workspace: Workspace, ok: boolean, message: string): Promise<GitOperationResult> {
+    return { ok, message, status: await this.status(workspace) };
+  }
+
+  private async validateBranchName(workspace: Workspace, raw: string): Promise<string> {
+    const name = String(raw ?? '').trim();
+    if (!name || name.length > 120) throw new Error('Enter a branch name (1 to 120 characters).');
+    const forbidden = ' ~^:?*[\\';
+    if (name.startsWith('-') || name.includes('\0') || /\s/.test(name) || Array.from(name).some((ch) => forbidden.includes(ch)) || name.includes('..') || name.includes('@{') || name.endsWith('.') || name.endsWith('.lock') || name.includes('//')) {
+      throw new Error('That branch name is not valid.');
+    }
+    try {
+      await this.git(workspace, ['check-ref-format', '--branch', name], 4000);
+    } catch {
+      throw new Error('That branch name is not valid.');
+    }
+    return name;
+  }
+
+  async createBranch(workspace: Workspace, rawName: string): Promise<GitOperationResult> {
+    if (!(await this.hasRepo(workspace))) return this.result(workspace, false, 'Not a Git repository.');
+    try {
+      const name = await this.validateBranchName(workspace, rawName);
+      const list = await this.branches(workspace);
+      if (list.branches.includes(name)) return this.result(workspace, false, `Branch ${name} already exists.`);
+      await this.git(workspace, ['checkout', '-b', name], 8000);
+      return this.result(workspace, true, `Created and switched to branch ${name}.`);
+    } catch (err) {
+      return this.result(workspace, false, `Could not create branch: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async checkoutBranch(workspace: Workspace, rawName: string): Promise<GitOperationResult> {
+    if (!(await this.hasRepo(workspace))) return this.result(workspace, false, 'Not a Git repository.');
+    try {
+      const name = await this.validateBranchName(workspace, rawName);
+      const list = await this.branches(workspace);
+      if (!list.branches.includes(name)) return this.result(workspace, false, `Branch ${name} does not exist.`);
+      if (list.current === name) return this.result(workspace, true, `Already on branch ${name}.`);
+      await this.git(workspace, ['checkout', name], 8000);
+      return this.result(workspace, true, `Switched to branch ${name}.`);
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      return this.result(workspace, false, `Could not switch branch: ${text.split('\n')[0].slice(0, 200)}`);
+    }
+  }
+
+  private cleanPaths(paths: string[]): string[] {
+    if (!Array.isArray(paths) || !paths.length) throw new Error('Choose at least one file.');
+    if (paths.length > 500) throw new Error('Too many files at once.');
+    return Array.from(new Set(paths.map((p) => this.safeGitPath(p))));
+  }
+
+  async stage(workspace: Workspace, paths: string[]): Promise<GitOperationResult> {
+    if (!(await this.hasRepo(workspace))) return this.result(workspace, false, 'Not a Git repository.');
+    try {
+      const clean = this.cleanPaths(paths);
+      await this.git(workspace, ['add', '-A', '--', ...clean], 12000);
+      return this.result(workspace, true, `Staged ${clean.length} file${clean.length === 1 ? '' : 's'}.`);
+    } catch (err) {
+      return this.result(workspace, false, `Could not stage: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`);
+    }
+  }
+
+  async unstage(workspace: Workspace, paths: string[]): Promise<GitOperationResult> {
+    if (!(await this.hasRepo(workspace))) return this.result(workspace, false, 'Not a Git repository.');
+    try {
+      const clean = this.cleanPaths(paths);
+      const head = await this.headRevision(workspace);
+      if (head) await this.git(workspace, ['restore', '--staged', '--', ...clean], 12000);
+      else await this.git(workspace, ['rm', '--cached', '-r', '--ignore-unmatch', '-q', '--', ...clean], 12000);
+      return this.result(workspace, true, `Unstaged ${clean.length} file${clean.length === 1 ? '' : 's'}.`);
+    } catch (err) {
+      return this.result(workspace, false, `Could not unstage: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`);
+    }
+  }
+
+  async commit(workspace: Workspace, rawMessage: string): Promise<GitOperationResult> {
+    if (!(await this.hasRepo(workspace))) return this.result(workspace, false, 'Not a Git repository.');
+    try {
+      const message = String(rawMessage ?? '').trim();
+      if (!message || message.length > 5000 || message.includes('\0')) return this.result(workspace, false, 'Enter a commit message (1 to 5000 characters).');
+      const { stdout } = await this.git(workspace, ['diff', '--cached', '--name-only'], 6000);
+      if (!stdout.trim()) return this.result(workspace, false, 'Stage at least one file before committing.');
+      await this.git(workspace, ['commit', '-m', message], 20000);
+      const head = await this.headRevision(workspace);
+      return this.result(workspace, true, `Committed ${head ? head.slice(0, 7) : 'changes'}: ${message.split('\n')[0].slice(0, 80)}`);
+    } catch (err) {
+      const text = err instanceof Error ? err.message : String(err);
+      const hint = /Please tell me who you are|Author identity unknown/i.test(text) ? ' Set Git user.name and user.email first.' : '';
+      return this.result(workspace, false, `Commit failed: ${text.split('\n')[0].slice(0, 200)}${hint}`);
+    }
+  }
+
+  /** Restore one file to the last commit. Untracked files are removed. Never deletes directories. */
+  async discard(workspace: Workspace, rawPath: string): Promise<GitOperationResult> {
+    if (!(await this.hasRepo(workspace))) return this.result(workspace, false, 'Not a Git repository.');
+    try {
+      const rel = this.safeGitPath(rawPath);
+      const status = await this.status(workspace);
+      const entry = status.files.find((f) => f.path === rel);
+      if (!entry) return this.result(workspace, false, `No working-tree change for ${rel}.`);
+      const abs = join(workspace.path, rel);
+      if (entry.status === '??') {
+        if (existsSync(abs) && statSync(abs).isFile()) unlinkSync(abs);
+        return this.result(workspace, true, `Removed untracked file ${rel}.`);
+      }
+      const head = await this.headRevision(workspace);
+      if (!head) return this.result(workspace, false, 'This repository has no commit yet, so Git cannot restore a baseline.');
+      if (entry.staged) await this.git(workspace, ['restore', '--source=HEAD', '--staged', '--worktree', '--', rel], 12000);
+      else await this.git(workspace, ['restore', '--worktree', '--', rel], 12000);
+      return this.result(workspace, true, `Reverted ${rel} to the last commit.`);
+    } catch (err) {
+      return this.result(workspace, false, `Could not revert: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`);
     }
   }
 }

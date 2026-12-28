@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, Clock3, FileCode2, FilePlus2, FileText, Folder, FolderGit2, FolderOpen, FolderPlus,
+  Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, Clock3, FileCode2, FilePlus2, FileText, Folder, FolderGit2, FolderOpen, FolderPlus,
   GitBranch, GitCompareArrows, History, LoaderCircle, Lock, LockOpen, Pencil, Plus, Search, Settings, Terminal as TerminalIcon, Trash2, X, XCircle, FolderKanban,
 } from 'lucide-react';
-import type { SearchResult, SymbolResult, TaskState, TreeEntry } from '../../shared/contracts';
+import type { SearchResult, SymbolResult, TaskSearchResult, TaskState, TreeEntry } from '../../shared/contracts';
 import { basename, cleanError, dirname, evidenceChecklist, relativeTime, truncate } from '../lib';
 import type { Controller } from '../state/useController';
 import { useDialogFocus } from './useDialogFocus';
@@ -65,9 +65,9 @@ function fileIcon(path: string) {
 }
 
 export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focusSignal: number }) {
-  const { workspace, workspaces, tree, gitStatus, detail, tasks, activeTaskId, activeFile, lockedFiles } = ctrl;
+  const { workspace, workspaces, tree, gitStatus, detail, tasks, activeTaskId, activeFile, lockedFiles, proposals } = ctrl;
   const { setTab, setNewProjectOpen, setActiveFile } = ctrl.setters;
-  const { openProject, openWorkspaceByPath, closeProject, openFile, selectTask, newTask, removeTask, createEntry, renameEntry, deleteEntry, refreshWorkspaceTree, toggleLock } = ctrl.actions;
+  const { openProject, openWorkspaceByPath, closeProject, openFile, selectTask, newTask, removeTask, createEntry, renameEntry, deleteEntry, refreshWorkspaceTree, toggleLock, acceptProposal, dismissProposal } = ctrl.actions;
   const [fileMenu, setFileMenu] = useState<{ path: string; x: number; y: number } | null>(null);
   const [projectMenu, setProjectMenu] = useState(false);
   const [query, setQuery] = useState('');
@@ -76,6 +76,9 @@ export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focu
   const [symbolResults, setSymbolResults] = useState<SymbolResult[]>([]);
   const [searching, setSearching] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [taskQuery, setTaskQuery] = useState('');
+  const [taskResults, setTaskResults] = useState<TaskSearchResult[]>([]);
+  const [searchingTasks, setSearchingTasks] = useState(false);
   const [prompt, setPrompt] = useState<FilePromptState | null>(null);
   const [promptError, setPromptError] = useState<string | null>(null);
   const promptInput = useRef<HTMLInputElement>(null);
@@ -106,8 +109,32 @@ export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focu
     setQuery('');
     setTextResults([]);
     setSymbolResults([]);
+    setTaskQuery('');
+    setTaskResults([]);
     setFileMenu(null);
   }, [workspace?.id]);
+
+  useEffect(() => {
+    const q = taskQuery.trim();
+    if (!workspace || q.length < 2) {
+      setTaskResults([]);
+      setSearchingTasks(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchingTasks(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const results = await api.tasks.search(workspace.id, q);
+        if (!cancelled) setTaskResults(results);
+      } catch (err) {
+        if (!cancelled) toast('error', cleanError(err));
+      } finally {
+        if (!cancelled) setSearchingTasks(false);
+      }
+    }, 240);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [taskQuery, workspace, api, toast]);
 
   useEffect(() => {
     if (!fileMenu) return;
@@ -384,22 +411,66 @@ export function WorkspaceSidebar({ ctrl, focusSignal }: { ctrl: Controller; focu
               <span className="section-label">Task history</span>
               <button type="button" className="text-btn" onClick={newTask}><Plus size={13} /> New task</button>
             </div>
-            {tasks.length === 0 && <div className="side-hint">No tasks yet for this project.</div>}
-            {tasks.slice(0, 8).map((t) => (
-              <div key={t.id} className={`task-row-wrap ${t.id === activeTaskId ? 'active' : ''}`}>
-                <button type="button" className="task-row" onClick={() => void selectTask(t.id)} title={t.goal}>
-                  <span className={`task-dot ${stateDotClass(t.state)}`} />
-                  <span className="task-row-main">
-                    <span className="task-row-title">{truncate(t.goal, 44)}</span>
-                    <span className="task-row-sub">{t.state.replace(/_/g, ' ')} · {relativeTime(t.updatedAt)}</span>
-                  </span>
-                </button>
-                {!['inspecting', 'planning', 'executing', 'waiting_for_approval', 'running_checks', 'reconnecting'].includes(t.state) && (
-                  <button type="button" className="task-remove" title="Delete task record" onClick={() => void removeTask(t.id)}><X size={12} /></button>
-                )}
-              </div>
-            ))}
+            <div className="search-box compact">
+              <Search size={12} className="search-icon" />
+              <input
+                value={taskQuery}
+                onChange={(e) => setTaskQuery(e.target.value)}
+                placeholder="Search tasks and decisions"
+                aria-label="Search task history"
+                spellCheck={false}
+              />
+              {taskQuery && <button type="button" className="search-clear" title="Clear task search" onClick={() => setTaskQuery('')}><X size={11} /></button>}
+            </div>
+            {taskQuery.trim().length >= 2 ? (
+              searchingTasks ? <div className="side-hint">Searching…</div>
+                : taskResults.length === 0 ? <div className="side-hint">No matching tasks, messages or approvals.</div>
+                  : taskResults.slice(0, 8).map((r) => (
+                    <div key={r.task.id} className={`task-row-wrap ${r.task.id === activeTaskId ? 'active' : ''}`}>
+                      <button type="button" className="task-row" onClick={() => void selectTask(r.task.id)} title={r.task.goal}>
+                        <span className={`task-dot ${stateDotClass(r.task.state)}`} />
+                        <span className="task-row-main">
+                          <span className="task-row-title">{truncate(r.task.goal, 44)}</span>
+                          <span className="task-row-sub">{r.matches[0] ? `${r.matches[0].type}: ${truncate(r.matches[0].text, 62)}` : r.task.state.replace(/_/g, ' ')}</span>
+                        </span>
+                      </button>
+                    </div>
+                  ))
+            ) : (
+              <>
+                {tasks.length === 0 && <div className="side-hint">No tasks yet for this project.</div>}
+                {tasks.slice(0, 8).map((t) => (
+                  <div key={t.id} className={`task-row-wrap ${t.id === activeTaskId ? 'active' : ''}`}>
+                    <button type="button" className="task-row" onClick={() => void selectTask(t.id)} title={t.goal}>
+                      <span className={`task-dot ${stateDotClass(t.state)}`} />
+                      <span className="task-row-main">
+                        <span className="task-row-title">{truncate(t.goal, 44)}</span>
+                        <span className="task-row-sub">{t.state.replace(/_/g, ' ')} · {relativeTime(t.updatedAt)}</span>
+                      </span>
+                    </button>
+                    {!['inspecting', 'planning', 'executing', 'waiting_for_approval', 'running_checks', 'reconnecting'].includes(t.state) && (
+                      <button type="button" className="task-remove" title="Delete task record" onClick={() => void removeTask(t.id)}><X size={12} /></button>
+                    )}
+                  </div>
+                ))}
+              </>
+            )}
           </div>
+          {proposals.length > 0 && (
+            <div className="side-section memory-proposals">
+              <div className="section-head-row"><span className="section-label">Memory suggestions</span><span className="section-count">{proposals.length}</span></div>
+              {proposals.slice(0, 3).map((p) => (
+                <div key={p.id} className="memory-proposal-card">
+                  <div className="memory-proposal-head"><span className="mini-tag">{p.kind}</span><span className="memory-proposal-title">{p.title}</span></div>
+                  <div className="memory-proposal-text" title={p.content}>{truncate(p.content.replace(/\s+/g, ' '), 130)}</div>
+                  <div className="memory-proposal-actions">
+                    <button type="button" className="text-btn" onClick={() => void acceptProposal(p.id)} title="Save this suggestion to project memory"><Check size={12} /> Add to memory</button>
+                    <button type="button" className="text-btn" onClick={() => void dismissProposal(p.id)} title="Dismiss this suggestion"><X size={12} /> Dismiss</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
           {ctrl.memory.length > 0 && (
             <div className="side-section">
               <div className="section-head-row"><span className="section-label">Project memory</span><span className="section-count">{ctrl.memory.length}</span></div>

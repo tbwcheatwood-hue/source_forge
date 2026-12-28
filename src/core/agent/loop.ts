@@ -1,8 +1,9 @@
-import type { MemoryEntry, TaskSummary, ToolReceipt } from '../../shared/contracts';
+import type { TaskSummary, ToolReceipt } from '../../shared/contracts';
 import { estimateMessageTokens, estimateToolTokens } from '../../shared/tokens';
 import { newId, nowIso, redactSecrets, sha256 } from '../util';
 import { captureTurnCheckpoint } from '../checkpoints';
 import { repairChatHistory, safeToolArguments, type LlmMessage } from '../providers';
+import { detectVerificationGate } from '../verification';
 import type { ApprovalCoordinator } from './approvals';
 import { buildSystemPrompt, compactLlmMessages, computeContextBudget, fitOutputTokens, pruneMessages, shouldCompact } from './context';
 import { RunInterrupted, type ActiveRun, type AgentDeps, type ToolContext } from './types';
@@ -57,6 +58,7 @@ export async function runAgentLoop(
       throw new Error(`Model ${task.model} is not verified for reliable tool calls. Switch models or use Ask/Plan read-only chat.`);
     }
     const incompatibleTools = new Set(cap?.incompatibleTools ?? []);
+    const gate = detectVerificationGate(workspace, settings.bridge.allowedOperations);
     let availableTools = tools.availableToolNames(task, toolsEnabled);
     const initialContextWindow = (await providers.contextWindow(task.provider, task.model)) ?? settings.providers[task.provider].contextTokens;
     const system = await buildSystemPrompt(deps, { task, workspace, cap, toolsEnabled, bridgeError, availableTools, contextTokens: initialContextWindow });
@@ -79,6 +81,7 @@ export async function runAgentLoop(
     let lastErrorFingerprint = '';
     let repeatErrorCount = 0;
     let verificationNudges = 0;
+    let malformedRetries = 0;
     let anyEdit = false;
     let lastCheckFailed = false;
     let lastCheckRan = false;
@@ -141,6 +144,10 @@ export async function runAgentLoop(
       const fit = fitOutputTokens({ contextWindow, promptTokens, safetyTokens: budget.safetyTokens, maxOutputTokens: settings.agent.maxOutputTokens });
       if (!fit.ok) throw new Error(fit.error);
       const maxTokens = fit.maxTokens;
+      deps.emit({
+        type: 'context:update', taskId, workspaceId: workspace.id,
+        contextUsedTokens: promptTokens, contextWindowTokens: contextWindow, contextMaxOutputTokens: maxTokens, contextIteration: iteration,
+      });
       const uiMessageId = newId('msg');
       let uiMessageCreated = false;
       let content = '';
@@ -208,9 +215,10 @@ export async function runAgentLoop(
         const needsVerification = task.mode === 'build' && toolsEnabled && anyEdit && !verifiedAfterEdit;
         if (needsVerification && verificationNudges < 2) {
           verificationNudges += 1;
+          const gateHint = gate.operation ? ` The verification gate for this project is the ${gate.operation} check${gate.command ? ` (${gate.command})` : ''}.` : '';
           const note = lastCheckRan && lastCheckFailed
-            ? 'Runtime verification: your last check is still failing. Diagnose the failure, fix the implementation if needed, and run the relevant check again. Do not claim success.'
-            : 'Runtime verification: you changed files after the last successful check. Run the most relevant check with run_check before finishing, and report its real result.';
+            ? `Runtime verification: your last ${gate.operation || 'project'} check is still failing. Diagnose the failure, fix the implementation if needed, and run the ${gate.operation || 'relevant'} check again with run_check. Do not claim success.${gateHint}`
+            : `Runtime verification: you changed files after the last passing verification gate. Run the ${gate.operation || 'most relevant'} check with run_check before finishing, and report its real result.${gateHint}`;
           messages.push({ role: 'user', content: note });
           store.setLlmMessages(taskId, messages);
           store.addMessage({ id: newId('msg'), taskId, role: 'system', content: note, createdAt: nowIso() });
@@ -231,6 +239,7 @@ export async function runAgentLoop(
       }
 
       emitState('executing');
+      let malformedThisTurn = false;
       for (let callIndex = 0; callIndex < toolCalls.length; callIndex++) {
         const tc = toolCalls[callIndex];
         const startedAt = nowIso();
@@ -270,6 +279,7 @@ export async function runAgentLoop(
         toolCallsUsed += 1;
 
         if ('error' in parsed) {
+          if (parsed.code === 'MALFORMED_TOOL_CALL') malformedThisTurn = true;
           baseReceipt.status = 'error';
           baseReceipt.summary = parsed.error.slice(0, 180);
           baseReceipt.finishedAt = nowIso();
@@ -366,7 +376,8 @@ export async function runAgentLoop(
         if (parsed.name === 'run_check' && outcome.exitCode !== undefined) {
           lastCheckRan = true;
           lastCheckFailed = !outcome.ok;
-          if (outcome.ok) verifiedAfterEdit = true;
+          // Only a passing check of the project's detected gate operation verifies the task.
+          if (outcome.ok && gate.operation && cleaned.operation === gate.operation) verifiedAfterEdit = true;
           const runs = store.listReceipts(taskId).filter((r) => r.toolName === 'run_check' && ['ok', 'error'].includes(r.status) && r.exitCode !== null);
           store.updateTask(taskId, { checksPassed: runs.filter((r) => r.exitCode === 0).length, checksTotal: runs.length });
         }
@@ -388,6 +399,15 @@ export async function runAgentLoop(
         }
         emitTask();
         emitDetail();
+      }
+      if (malformedThisTurn && malformedRetries < 2 && !run.stopReason) {
+        malformedRetries += 1;
+        const repair = 'One tool call in your last message was malformed (bad JSON or a missing function name). It was not executed. Make one corrected tool call now with a single JSON object that matches the tool schema. Do not repeat the malformed call.';
+        messages.push({ role: 'user', content: repair });
+        store.setLlmMessages(taskId, messages);
+        store.addMessage({ id: newId('msg'), taskId, role: 'system', content: 'Retrying once after a malformed tool call.', createdAt: nowIso() });
+        emitDetail();
+        continue;
       }
       if (run.stopReason) throw new RunInterrupted();
     }
@@ -414,16 +434,17 @@ export async function runAgentLoop(
   function rememberSuccess(taskSummary: TaskSummary, workspaceId: string, finalMessage: string): void {
     const patches = store.listPatches(taskSummary.id).filter((p) => p.status === 'applied');
     if (!patches.length) return;
-    const existing = store.listMemory(workspaceId).find((m) => m.provenance === `task:${taskSummary.id}`);
+    const provenance = `task:${taskSummary.id}`;
     const content = redactSecrets(`Completed: ${taskSummary.goal}\nFiles: ${Array.from(new Set(patches.flatMap((p) => p.files.map((f) => f.path)))).join(', ')}\nOutcome: ${finalMessage.slice(0, 900)}`);
-    if (existing) {
-      store.updateMemory(existing.id, { content });
-    } else {
-      const entry: MemoryEntry = {
-        id: newId('mem'), workspaceId, kind: 'fix', title: taskSummary.goal.slice(0, 100),
-        content, provenance: `task:${taskSummary.id}`, createdAt: nowIso(), updatedAt: nowIso(),
-      };
-      store.addMemory(entry);
+    const accepted = store.listMemory(workspaceId).find((m) => m.provenance === provenance);
+    if (accepted) {
+      store.updateMemory(accepted.id, { content });
+      return;
     }
+    // Suggest memory; the operator decides whether it becomes part of project memory.
+    store.upsertMemoryProposal({
+      id: newId('mprop'), workspaceId, taskId: taskSummary.id, kind: 'fix',
+      title: redactSecrets(taskSummary.goal.slice(0, 100)), content, provenance,
+    });
   }
 }

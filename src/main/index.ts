@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, safeStorage } from 'electron';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { basename } from 'node:path';
 import { join } from 'node:path';
 import type {
   AppEvent, AgentMode, Attachment, MemoryEntry, ProviderKind, RewindScope, TaskMode,
@@ -77,6 +78,14 @@ function setupIpc(): void {
   handle('app:openWorkspace', (path: string) => runtime.openWorkspace(path));
   handle('app:closeWorkspace', () => runtime.closeWorkspace());
   handle('app:openPreviewWindow', (url: string) => openPreviewWindow(String(url ?? '')));
+  handle('app:saveTextFile', async (defaultName: string, content: string) => {
+    if (typeof content !== 'string' || content.length > 8 * 1024 * 1024) throw new Error('Export is too large.');
+    const safeName = basename(String(defaultName ?? 'source-forge-export.md')).replace(/[^A-Za-z0-9._-]/g, '-') || 'source-forge-export.md';
+    const result = await dialog.showSaveDialog(mainWindow!, { title: 'Save Source Forge export', defaultPath: join(app.getPath('documents'), safeName), filters: [{ name: 'Markdown', extensions: ['md'] }, { name: 'All files', extensions: ['*'] }] });
+    if (result.canceled || !result.filePath) return null;
+    writeFileSync(result.filePath, content, 'utf8');
+    return result.filePath;
+  });
   ipcMain.on('app:windowControl', (_event, action: string) => {
     if (!mainWindow) return;
     if (action === 'minimize') mainWindow.minimize();
@@ -117,12 +126,22 @@ function setupIpc(): void {
   handle('workspace:gitDiff', async (workspaceId: string, rel?: string) => {
     const ws = runtime.requireWorkspace(workspaceId);
     if (rel) runtime.files.resolveInWorkspace(ws, rel);
-    return runtime.git.diff(ws, rel);
+    return redactSecrets(await runtime.git.diff(ws, rel));
   });
   handle('workspace:gitLog', (workspaceId: string) => runtime.git.log(runtime.requireWorkspace(workspaceId)));
+  handle('workspace:gitBranches', (workspaceId: string) => runtime.gitBranches(workspaceId));
+  handle('workspace:gitStage', (workspaceId: string, paths: string[]) => runtime.gitStage(workspaceId, Array.isArray(paths) ? paths.map(String) : []));
+  handle('workspace:gitUnstage', (workspaceId: string, paths: string[]) => runtime.gitUnstage(workspaceId, Array.isArray(paths) ? paths.map(String) : []));
+  handle('workspace:gitCommit', (workspaceId: string, message: string) => runtime.gitCommit(workspaceId, String(message ?? '')));
+  handle('workspace:gitDiscard', (workspaceId: string, rel: string) => runtime.gitDiscard(workspaceId, String(rel ?? '')));
+  handle('workspace:gitCreateBranch', (workspaceId: string, name: string) => runtime.gitCreateBranch(workspaceId, String(name ?? '')));
+  handle('workspace:gitCheckoutBranch', (workspaceId: string, name: string) => runtime.gitCheckoutBranch(workspaceId, String(name ?? '')));
+  handle('workspace:verificationGate', (workspaceId: string) => runtime.verificationGate(workspaceId));
   handle('workspace:previewCommands', (workspaceId: string) => runtime.previewCommands(workspaceId));
   handle('workspace:mcpConfig', (workspaceId: string) => runtime.mcpConfig(workspaceId));
   handle('workspace:trustMcp', (workspaceId: string) => runtime.trustMcp(workspaceId));
+  handle('workspace:mcpControl', (workspaceId: string) => runtime.mcpControl(workspaceId));
+  handle('workspace:setMcpToolEnabled', (workspaceId: string, name: string, enabled: boolean) => runtime.setMcpToolEnabled(workspaceId, String(name ?? ''), Boolean(enabled)));
   handle('workspace:skills', (workspaceId: string) => runtime.skills(workspaceId));
   handle('workspace:approvalRules', (workspaceId: string) => runtime.approvalRules(workspaceId));
   handle('workspace:updateApprovalRules', (workspaceId: string, patch: Record<string, unknown>) => runtime.updateApprovalRules(workspaceId, patch as never));
@@ -159,6 +178,9 @@ function setupIpc(): void {
   handle('tasks:compact', (taskId: string) => runtime.agents.compactTask(taskId));
   handle('tasks:setAgentMode', (taskId: string, mode: AgentMode) => runtime.setAgentMode(taskId, mode));
   handle('tasks:rewind', (taskId: string, turnId: string, scope?: RewindScope) => runtime.rewindTask(taskId, String(turnId ?? ''), scope));
+  handle('tasks:verify', (taskId: string, operation?: string) => runtime.agents.verifyTask(String(taskId ?? ''), typeof operation === 'string' ? operation : undefined));
+  handle('tasks:search', (workspaceId: string, query: string) => runtime.searchTasks(workspaceId, String(query ?? '')));
+  handle('tasks:export', (taskId: string) => runtime.exportTask(taskId));
 
   handle('changes:list', (workspaceId: string) => runtime.agents.refreshPatchStaleness(runtime.requireWorkspace(workspaceId)));
   handle('changes:rollback', (patchId: string) => runtime.agents.rollbackPatch(patchId));
@@ -212,6 +234,9 @@ function setupIpc(): void {
     if (typeof id !== 'string') throw new Error('Memory id is invalid.');
     runtime.store.removeMemory(id);
   });
+  handle('memory:listProposals', (workspaceId: string) => runtime.listMemoryProposals(workspaceId));
+  handle('memory:acceptProposal', (id: string) => runtime.acceptMemoryProposal(id));
+  handle('memory:dismissProposal', (id: string) => runtime.dismissMemoryProposal(id));
 }
 
 function isLoopbackHttp(raw: string): boolean {

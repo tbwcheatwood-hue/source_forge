@@ -13,6 +13,7 @@ export interface ControllerEventsDeps {
   toast: (level: 'info' | 'success' | 'warning' | 'error', message: string) => void;
   refreshChanges: () => Promise<void>;
   refreshMemory: () => Promise<void>;
+  refreshProposals: () => Promise<void>;
   refreshOpenTabsFromDisk: (paths?: string[]) => Promise<void>;
   refreshTreeAndGit: (ws: Workspace) => Promise<void>;
   loadTask: (taskId: string) => Promise<void>;
@@ -22,6 +23,7 @@ export interface ControllerEventsDeps {
   setPendingApproval: React.Dispatch<React.SetStateAction<TaskDetail['approvals'][number] | null>>;
   setBridge: React.Dispatch<React.SetStateAction<BridgeStatus>>;
   setProviderStatuses: React.Dispatch<React.SetStateAction<Record<ProviderKind, ConnectionTest | null>>>;
+  mergeCap: (cap: import('../../shared/contracts').ModelCapabilities) => void;
 }
 
 /**
@@ -31,8 +33,8 @@ export interface ControllerEventsDeps {
 export function useControllerEvents(deps: ControllerEventsDeps): void {
   const {
     api, activeWsRef, activeTaskRef, suppressAutoSelectRef, toast,
-    refreshChanges, refreshMemory, refreshOpenTabsFromDisk, refreshTreeAndGit, loadTask,
-    setTasks, setDetail, setActiveTaskId, setPendingApproval, setBridge, setProviderStatuses,
+    refreshChanges, refreshMemory, refreshProposals, refreshOpenTabsFromDisk, refreshTreeAndGit, loadTask,
+    setTasks, setDetail, setActiveTaskId, setPendingApproval, setBridge, setProviderStatuses, mergeCap,
   } = deps;
 
   useEffect(() => {
@@ -52,6 +54,8 @@ export function useControllerEvents(deps: ControllerEventsDeps): void {
             }
             if (['completed', 'failed', 'cancelled', 'paused', 'outcome_unknown'].includes(ev.task.state)) {
               liveStore.clearStream(ev.task.id);
+              liveStore.clearContext(ev.task.id);
+              void refreshProposals();
             }
           } else if (ev.taskId) {
             if (!isActiveWorkspaceEvent(active?.id, ev.workspaceId)) break;
@@ -87,6 +91,21 @@ export function useControllerEvents(deps: ControllerEventsDeps): void {
             const open = ev.detail.approvals.find((a) => a.status === 'pending');
             if (open) setPendingApproval(open);
           }
+          break;
+        }
+        case 'context:update': {
+          if (!ev.taskId) break;
+          if (ev.contextUsedTokens === undefined || ev.contextWindowTokens === undefined) break;
+          liveStore.setContext(ev.taskId, {
+            usedTokens: ev.contextUsedTokens,
+            windowTokens: ev.contextWindowTokens,
+            maxOutputTokens: ev.contextMaxOutputTokens ?? 0,
+            iteration: ev.contextIteration ?? 0,
+          });
+          break;
+        }
+        case 'capabilities:update': {
+          if (ev.capability) mergeCap(ev.capability);
           break;
         }
         case 'message:delta': {
@@ -165,5 +184,5 @@ export function useControllerEvents(deps: ControllerEventsDeps): void {
       }
     });
     return off;
-  }, [api, activeWsRef, activeTaskRef, suppressAutoSelectRef, toast, refreshChanges, refreshMemory, refreshOpenTabsFromDisk, refreshTreeAndGit, loadTask, setTasks, setDetail, setActiveTaskId, setPendingApproval, setBridge, setProviderStatuses]);
+  }, [api, activeWsRef, activeTaskRef, suppressAutoSelectRef, toast, refreshChanges, refreshMemory, refreshProposals, refreshOpenTabsFromDisk, refreshTreeAndGit, loadTask, setTasks, setDetail, setActiveTaskId, setPendingApproval, setBridge, setProviderStatuses, mergeCap]);
 }

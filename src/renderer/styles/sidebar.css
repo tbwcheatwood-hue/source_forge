@@ -333,3 +333,12 @@
 .file-context-menu button { display: flex; align-items: center; gap: 7px; width: 100%; text-align: left; padding: 7px 9px; border: none; border-radius: 6px; background: transparent; color: var(--text); font-size: 12px; cursor: pointer; }
 .file-context-menu button:hover { background: var(--bg-hover); }
 .mini-tag.locked { display: inline-flex; align-items: center; gap: 3px; color: var(--amber); }
+
+/* Memory proposals */
+.memory-proposal-card { border: 1px solid var(--border-soft); border-radius: 8px; padding: 7px 8px; margin-top: 6px; background: var(--bg-panel-2); }
+.memory-proposal-head { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.memory-proposal-title { font-size: 11.5px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.memory-proposal-text { font-size: 11px; color: var(--text-2); margin-top: 4px; line-height: 1.35; }
+.memory-proposal-actions { display: flex; gap: 8px; margin-top: 6px; }
+.memory-proposal-actions .text-btn { background: transparent; border: none; color: var(--text-2); font-size: 10.5px; display: inline-flex; align-items: center; gap: 3px; cursor: pointer; padding: 2px 0; }
+.memory-proposal-actions .text-btn:hover { color: var(--text); }

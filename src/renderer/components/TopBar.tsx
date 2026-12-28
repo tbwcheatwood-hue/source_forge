@@ -6,7 +6,7 @@ import type { ProviderKind } from '../../shared/contracts';
 import { providerLabel } from '../../shared/defaults';
 import { capIsToolReady, capLabel, truncate } from '../lib';
 import type { Controller } from '../state/useController';
-import { usePreviewSession } from '../state/liveStore';
+import { useContextUsage, usePreviewSession } from '../state/liveStore';
 import { BrandMark } from './Brand';
 
 interface Props {
@@ -28,6 +28,7 @@ export function TopBar({ ctrl }: Props) {
   const menuRef = useRef<HTMLDivElement>(null);
   const healthRef = useRef<HTMLDivElement>(null);
   const preview = usePreviewSession(workspace?.id ?? null);
+  const liveContext = useContextUsage(ctrl.activeTaskId);
 
   useEffect(() => {
     if (!modelMenu && !healthOpen) return;
@@ -57,8 +58,13 @@ export function TopBar({ ctrl }: Props) {
   else if (!connected && !bridgeConnected && !busy && !status?.reachable && bridge.state !== 'connecting') health = 'err';
   const healthTitle = `Provider: ${connText} · Bridge: ${bridgeText}`;
 
-  const ratio = contextUsage.limitTokens > 0 ? contextUsage.usedTokens / contextUsage.limitTokens : 0;
+  const shownUsed = liveContext ? liveContext.usedTokens : contextUsage.usedTokens;
+  const shownLimit = liveContext && liveContext.windowTokens > 0 ? liveContext.windowTokens : contextUsage.limitTokens;
+  const ratio = shownLimit > 0 ? shownUsed / shownLimit : 0;
   const tokenClass = ratio >= 0.9 ? 'danger' : ratio >= 0.75 ? 'warn' : '';
+  const contextTitle = liveContext
+    ? `Prompt usage from the last agent request: ${shownUsed.toLocaleString()} of ${shownLimit.toLocaleString()} tokens (tool schemas included). Output reserve ${liveContext.maxOutputTokens.toLocaleString()} tokens. Auto-compaction runs near 75% of the context window.`
+    : `Estimated prompt usage: ${shownUsed.toLocaleString()} of ${shownLimit.toLocaleString()} tokens. Auto-compaction runs near 75% of the context window.`;
 
   return (
     <header className="topbar">
@@ -162,9 +168,9 @@ export function TopBar({ ctrl }: Props) {
 
         <span
           className={`token-pill ${tokenClass}`}
-          title={`Estimated prompt usage: ${contextUsage.usedTokens.toLocaleString()} of ${contextUsage.limitTokens.toLocaleString()} tokens. Auto-compaction runs near 75% of the context window.`}
+          title={contextTitle}
         >
-          {formatTokens(contextUsage.usedTokens)}/{formatTokens(contextUsage.limitTokens)}
+          {formatTokens(shownUsed)}/{formatTokens(shownLimit)}
         </span>
 
         <button

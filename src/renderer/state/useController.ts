@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
-  AgentMode, AppSettings, ApprovalRules, Attachment, Bootstrap, BridgeStatus, FileContent, GitStatus, MemoryEntry, ModelCapabilities,
-  PatchRecord, PickedElement, PreviewCommand, ProviderKind, RewindResult, RewindScope, RollbackResult, TaskDetail, TaskMode, TaskSummary, ToolchainInfo, TreeEntry, Workspace, SourceForgeApi,
+  AgentMode, AppSettings, ApprovalRules, Attachment, Bootstrap, BridgeStatus, FileContent, GitOperationResult, GitStatus, McpControl, MemoryEntry, MemoryProposal, ModelCapabilities,
+  PatchRecord, PickedElement, PreviewCommand, ProviderKind, RewindResult, RewindScope, RollbackResult, TaskDetail, TaskMode, TaskSummary, ToolchainInfo, TreeEntry, VerificationGate, Workspace, SourceForgeApi,
 } from '../../shared/contracts';
 import { DEFAULT_SETTINGS } from '../../shared/defaults';
 import { estimateTokens } from '../../shared/tokens';
@@ -62,6 +62,9 @@ export function useController() {
   const [gitStatus, setGitStatus] = useState<GitStatus | null>(null);
   const [changes, setChanges] = useState<PatchRecord[]>([]);
   const [memory, setMemory] = useState<MemoryEntry[]>([]);
+  const [proposals, setProposals] = useState<MemoryProposal[]>([]);
+  const [verificationGate, setVerificationGate] = useState<VerificationGate | null>(null);
+  const [mcpControl, setMcpControl] = useState<McpControl | null>(null);
   const [bridge, setBridge] = useState<BridgeStatus>({
     state: 'disconnected', workspaceId: null, workspacePath: null, protocolVersion: null, serverName: null, serverVersion: null, transport: 'stdio',
     toolCount: 0, readOnly: null, codingMode: null, killSwitch: null, writeTools: [], readOnlyTools: [], elicitationSupported: false, sandbox: null, error: null, checkedAt: '',
@@ -161,11 +164,40 @@ export function useController() {
     const ws = activeWsRef.current;
     if (!ws) {
       setMemory([]);
+      setProposals([]);
       return;
     }
     try {
       const next = await api.memory.list(ws.id);
       if (activeWsRef.current?.id === ws.id) setMemory(next);
+    } catch (err) {
+      toast('error', cleanError(err));
+    }
+  }, [api, toast]);
+
+  const refreshProposals = useCallback(async () => {
+    const ws = activeWsRef.current;
+    if (!ws) {
+      setProposals([]);
+      return;
+    }
+    try {
+      const next = await api.memory.listProposals(ws.id);
+      if (activeWsRef.current?.id === ws.id) setProposals(next);
+    } catch {
+      /* proposals are optional UI state */
+    }
+  }, [api]);
+
+  const refreshMcpControl = useCallback(async () => {
+    const ws = activeWsRef.current;
+    if (!ws) {
+      setMcpControl(null);
+      return;
+    }
+    try {
+      const next = await api.workspace.mcpControl(ws.id);
+      if (activeWsRef.current?.id === ws.id) setMcpControl(next);
     } catch (err) {
       toast('error', cleanError(err));
     }
@@ -222,15 +254,18 @@ export function useController() {
     setChanges([]);
     setTasks([]);
     setMemory([]);
+    setProposals([]);
+    setVerificationGate(null);
+    setMcpControl(null);
     setPreviewCommands([]);
     setDetail(null);
     setActiveTaskId(null);
     activeTaskRef.current = null;
     try {
-      const [nextTree, nextGit, nextChanges, nextTasks, nextPreview, nextCommands, nextBridge, nextMemory, nextRules, nextLocked] = await Promise.all([
+      const [nextTree, nextGit, nextChanges, nextTasks, nextPreview, nextCommands, nextBridge, nextMemory, nextRules, nextLocked, nextGate, nextProposals] = await Promise.all([
         api.workspace.tree(ws.id), api.workspace.gitStatus(ws.id), api.changes.list(ws.id), api.tasks.list(ws.id),
         api.runner.status(ws.id), api.workspace.previewCommands(ws.id), api.bridge.status(ws.id), api.memory.list(ws.id),
-        api.workspace.approvalRules(ws.id), api.files.locked(ws.id),
+        api.workspace.approvalRules(ws.id), api.files.locked(ws.id), api.workspace.verificationGate(ws.id), api.memory.listProposals(ws.id),
       ]);
       if (!workspaceGate.isCurrent(currentToken) || activeWsRef.current?.id !== ws.id) return;
       setTree(nextTree);
@@ -243,6 +278,8 @@ export function useController() {
       setMemory(nextMemory);
       setApprovalRules(nextRules);
       setLockedFiles(nextLocked);
+      setVerificationGate(nextGate);
+      setProposals(nextProposals);
       if (nextTasks.length) {
         const latest = nextTasks.find((t) => t.state === 'waiting_for_approval' || t.state === 'outcome_unknown') ?? nextTasks[0];
         await loadTask(latest.id);
@@ -292,8 +329,8 @@ export function useController() {
   // The app-event bridge lives in its own module; high-frequency deltas/preview updates go to liveStore.
   useControllerEvents({
     api, activeWsRef, activeTaskRef, suppressAutoSelectRef, toast,
-    refreshChanges, refreshMemory, refreshOpenTabsFromDisk, refreshTreeAndGit, loadTask,
-    setTasks, setDetail, setActiveTaskId, setPendingApproval, setBridge, setProviderStatuses,
+    refreshChanges, refreshMemory, refreshProposals, refreshOpenTabsFromDisk, refreshTreeAndGit, loadTask,
+    setTasks, setDetail, setActiveTaskId, setPendingApproval, setBridge, setProviderStatuses, mergeCap,
   });
 
   const confirmDiscardDirtyTabs = useCallback((): boolean => {
@@ -390,6 +427,9 @@ export function useController() {
       setPreviewCommands([]);
       setBridge(b.bridge);
       setMemory([]);
+      setProposals([]);
+      setVerificationGate(null);
+      setMcpControl(null);
       setApprovalRules(null);
       if (previousId) liveStore.clearPreview(previousId);
     } catch (err) {
@@ -416,7 +456,9 @@ export function useController() {
     await updateSettings({ providers: { [kind]: { model } } });
     const cap = await api.providers.getCapabilities(kind, model);
     if (cap) mergeCap(cap);
-  }, [api, mergeCap, updateSettings]);
+    // A newly selected model without a checked capability gets a real tool-use probe automatically.
+    if (!cap?.checked) void probeSelectedModel(kind, model);
+  }, [api, mergeCap, probeSelectedModel, updateSettings]);
 
   const setProvider = useCallback(async (kind: ProviderKind) => {
     if (kind === settingsRef.current.provider) return;
@@ -622,14 +664,15 @@ export function useController() {
   }, []);
   const clearQueuedPrompt = useCallback(() => setQueuedPrompt(null), []);
 
-  const resolveApproval = useCallback(async (decision: 'approve' | 'deny') => {
+  const resolveApproval = useCallback(async (decision: 'approve' | 'deny', rememberForSession = false) => {
     const approval = pendingApproval;
     if (!approval) return;
     setResolvingApproval(true);
     try {
-      await api.tasks.resolveApproval({ approvalId: approval.id, decision });
+      await api.tasks.resolveApproval({ approvalId: approval.id, decision, ...(rememberForSession ? { rememberForSession: true } : {}) });
       setPendingApproval(null);
       if (decision === 'deny') toast('info', 'Denied. Nothing was executed.');
+      else if (rememberForSession) toast('success', 'Approved for this app session. Matching requests will run without asking again until you restart Source Forge.');
     } catch (err) {
       toast('error', cleanError(err));
       setPendingApproval(null);
@@ -910,6 +953,149 @@ export function useController() {
     }
   }, [api, refreshMemory, toast]);
 
+  const acceptProposal = useCallback(async (id: string) => {
+    try {
+      await api.memory.acceptProposal(id);
+      await Promise.all([refreshMemory(), refreshProposals()]);
+      toast('success', 'Added to project memory.');
+    } catch (err) {
+      toast('error', cleanError(err));
+    }
+  }, [api, refreshMemory, refreshProposals, toast]);
+
+  const dismissProposal = useCallback(async (id: string) => {
+    try {
+      await api.memory.dismissProposal(id);
+      await refreshProposals();
+      toast('info', 'Memory suggestion dismissed.');
+    } catch (err) {
+      toast('error', cleanError(err));
+    }
+  }, [api, refreshProposals, toast]);
+
+  const verifyTask = useCallback(async (operation?: string): Promise<TaskDetail | null> => {
+    const id = activeTaskRef.current;
+    if (!id) return null;
+    try {
+      const d = await api.tasks.verify(id, operation);
+      setDetail(d);
+      setTasks((prev) => upsertTask(prev, d.task));
+      return d;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    }
+  }, [api, toast]);
+
+  const exportTask = useCallback(async (): Promise<string | null> => {
+    const id = activeTaskRef.current;
+    if (!id) return null;
+    try {
+      const data = await api.tasks.export(id);
+      const saved = await api.app.saveTextFile(data.filename, data.markdown);
+      if (saved) toast('success', `Exported task record to ${saved}`);
+      return saved;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    }
+  }, [api, toast]);
+
+  const gitStageFiles = useCallback(async (paths: string[], stage: boolean): Promise<GitOperationResult | null> => {
+    const ws = activeWsRef.current;
+    if (!ws) return null;
+    try {
+      const result = stage ? await api.workspace.gitStage(ws.id, paths) : await api.workspace.gitUnstage(ws.id, paths);
+      await refreshTreeAndGit(ws);
+      toast(result.ok ? 'success' : 'error', result.message);
+      return result;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    }
+  }, [api, refreshTreeAndGit, toast]);
+
+  const gitCommitChanges = useCallback(async (message: string): Promise<GitOperationResult | null> => {
+    const ws = activeWsRef.current;
+    if (!ws) return null;
+    try {
+      const result = await api.workspace.gitCommit(ws.id, message);
+      await refreshTreeAndGit(ws);
+      toast(result.ok ? 'success' : 'error', result.message);
+      return result;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    }
+  }, [api, refreshTreeAndGit, toast]);
+
+  const gitDiscardFile = useCallback(async (path: string): Promise<GitOperationResult | null> => {
+    const ws = activeWsRef.current;
+    if (!ws) return null;
+    try {
+      const result = await api.workspace.gitDiscard(ws.id, path);
+      await refreshTreeAndGit(ws);
+      if (result.ok) await refreshOpenTabsFromDisk([path]);
+      toast(result.ok ? 'success' : 'error', result.message);
+      return result;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    }
+  }, [api, refreshOpenTabsFromDisk, refreshTreeAndGit, toast]);
+
+  const createGitBranch = useCallback(async (name: string): Promise<GitOperationResult | null> => {
+    const ws = activeWsRef.current;
+    if (!ws) return null;
+    try {
+      const result = await api.workspace.gitCreateBranch(ws.id, name);
+      await refreshTreeAndGit(ws);
+      toast(result.ok ? 'success' : 'error', result.message);
+      return result;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    }
+  }, [api, refreshTreeAndGit, toast]);
+
+  const checkoutGitBranch = useCallback(async (name: string): Promise<GitOperationResult | null> => {
+    const ws = activeWsRef.current;
+    if (!ws) return null;
+    try {
+      const result = await api.workspace.gitCheckoutBranch(ws.id, name);
+      await refreshTreeAndGit(ws);
+      toast(result.ok ? 'success' : 'error', result.message);
+      return result;
+    } catch (err) {
+      toast('error', cleanError(err));
+      return null;
+    }
+  }, [api, refreshTreeAndGit, toast]);
+
+  const toggleMcpTool = useCallback(async (name: string, enabled: boolean): Promise<void> => {
+    const ws = activeWsRef.current;
+    if (!ws) return;
+    try {
+      const next = await api.workspace.setMcpToolEnabled(ws.id, name, enabled);
+      setMcpControl(next);
+      toast('success', enabled ? `Enabled MCP tool ${name}.` : `Disabled MCP tool ${name}.`);
+    } catch (err) {
+      toast('error', cleanError(err));
+    }
+  }, [api, toast]);
+
+  const trustProjectMcp = useCallback(async (): Promise<void> => {
+    const ws = activeWsRef.current;
+    if (!ws) return;
+    try {
+      await api.workspace.trustMcp(ws.id);
+      await refreshMcpControl();
+      toast('success', 'Trusted this project MCP configuration.');
+    } catch (err) {
+      toast('error', cleanError(err));
+    }
+  }, [api, refreshMcpControl, toast]);
+
   const finishOnboarding = useCallback(async () => {
     await updateSettings({ onboardingComplete: true });
     _setOnboardingOpen(false);
@@ -938,7 +1124,7 @@ export function useController() {
   const hasPendingApproval = Boolean(pendingApproval);
 
   return {
-    api, ready, startupError, settings, workspaces, workspace, tasks, activeTaskId, detail, tree, gitStatus, changes, memory, bridge,
+    api, ready, startupError, settings, workspaces, workspace, tasks, activeTaskId, detail, tree, gitStatus, changes, memory, proposals, verificationGate, mcpControl, bridge,
     providerStatuses, models, caps, providerBusy, probeRunning, toolchains, appVersion, dataDir, tab, openTabs, activeFile, pendingReveal,
     previewCommands, previewCommandIndex, rollbackNotice, rollingBack, pendingApproval, resolvingApproval, toasts, busy,
     settingsOpen, settingsTab, onboardingOpen, newProjectOpen, paletteOpen, approvalRules, queuedPrompt,
@@ -952,9 +1138,10 @@ export function useController() {
       toast, dismissToast, openProject, openWorkspaceByPath, createProject, closeProject, refreshWorkspaceTree, updateSettings, selectModel, setProvider,
       probeSelectedModel, testProvider, refreshProvider, selectTask, newTask, sendTask, pauseTask, stopTask, resumeTask, reconcileTask, removeTask,
       resolveApproval, runProject, stopPreview, stopActive, openFile, updateBuffer, saveFile, reloadTab, closeTab, createEntry, renameEntry, deleteEntry,
-      attachActiveFile, attachImage, rollbackPatch, retryBridge, addMemory, updateMemory, removeMemory, finishOnboarding,
+      attachActiveFile, attachImage, rollbackPatch, retryBridge, addMemory, updateMemory, removeMemory, acceptProposal, dismissProposal, finishOnboarding,
       compactTask, rewindTask, applyHunks, updateApprovalRules, queueAgentPrompt, clearQueuedPrompt,
-      setAgentMode, toggleLock,
+      setAgentMode, toggleLock, verifyTask, exportTask, gitStageFiles, gitCommitChanges, gitDiscardFile, createGitBranch, checkoutGitBranch,
+      refreshMcpControl, toggleMcpTool, trustProjectMcp, refreshProposals,
     },
   };
 }

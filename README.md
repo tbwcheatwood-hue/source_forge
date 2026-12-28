@@ -131,6 +131,30 @@ After that, the desktop entry is:
 
 If you want a separate launcher script instead of a `.desktop` entry, use the same script directly.
 
+### Packaged user-local install
+
+Install a self-contained copy under `~/.local/opt/source-forge` (built app + Electron runtime + resources), with a launcher at `~/.local/bin/source-forge` and a desktop entry:
+
+```bash
+cd /home/monolith/JAWBS/source-forge
+npm run package:local          # runs the build, then installs
+# or, when dist/ and dist-electron/ are already built:
+node scripts/package-local.sh --skip-build
+```
+
+Run the installed copy with `source-forge` from a terminal or the Source Forge desktop entry. Set `SOURCE_FORGE_INSTALL_DIR` to install to a different folder. The install adds `--no-sandbox` unless `SOURCE_FORGE_USE_SANDBOX=1` is set, matching this machine's Electron requirement.
+
+### Repeatable smoke test
+
+Drive the real Electron app through its renderer with an isolated data dir and a temporary Git project (no model or Bridge required):
+
+```bash
+npm run test:smoke
+npm run test:smoke -- --installed
+```
+
+The smoke test checks the app shell and seeded workspace, task history search, memory proposal acceptance, verification gate/output, the Settings MCP panel, and real Git stage/commit through the UI.
+
 ### Local checkout requirements
 
 - Node.js at `~/.local/opt/node-v26.15.1-linux-x64` on this machine
@@ -151,6 +175,7 @@ source-forge/
 ├── tsconfig.node.json
 ├── vite.config.ts
 ├── .gitignore
+├── LICENSE
 ├── desktop-launch.sh
 ├── docs/
 │   ├── source-forge-concept.webp
@@ -160,7 +185,10 @@ source-forge/
 │   └── pty_bridge.py
 ├── scripts/
 │   ├── build-main.mjs
-│   └── dev.mjs
+│   ├── dev.mjs
+│   ├── install-local.sh
+│   ├── package-local.sh
+│   └── smoke-test.ts
 ├── src/
 │   ├── main/
 │   │   ├── index.ts
@@ -185,18 +213,23 @@ source-forge/
 ```bash
 cd /home/monolith/JAWBS/source-forge
 
-npx tsc --noEmit -p tsconfig.json
-npx tsc --noEmit -p tsconfig.node.json
-node scripts/build-main.mjs
-npx vite build --config vite.config.ts
-bash -n desktop-launch.sh
+npm run typecheck
+npm run build
+bash -n desktop-launch.sh scripts/install-local.sh scripts/package-local.sh
 ```
 
-Focused tests used during this build:
+Unit and integration tests:
 
 ```bash
 cd /home/monolith/JAWBS/source-forge
-npx tsx --test tests/slack-determinism.test.ts tests/providers-smoke.test.ts
+npm test
+```
+
+Real-app smoke test:
+
+```bash
+npm run test:smoke
+npm run test:smoke -- --installed
 ```
 
 ---
@@ -207,12 +240,19 @@ This install gives you a working local launcher and a README that marks screensh
 
 The live acceptance test `tests/e2e-live.ts` passes 4 tests against a real LM Studio model and Tim's MCP Bridge.
 
-The following are not finished yet:
+Implemented since the first shell:
+
+- Self-contained user-local package install (`npm run package:local`) with launcher and desktop entry
+- Repeatable CDP smoke test against the real Electron app (`npm run test:smoke`)
+- One verification gate per task (detected once, gate-only `verified`, operator Run check)
+- Real Git actions in Changes (stage, unstage, commit, branch switch/create, revert file)
+- Session approval policy and expanded secret redaction
+- Task history search, redacted Markdown export, memory proposals, MCP tool control
+
+Still not finished:
 
 - Real screenshots (the files in `docs/images/` are valid placeholder images, not live captures)
-- A packaged user-local install path beyond the working launcher and `.desktop` entry
-
-Until those are done, this is a buildable local shell with real backend contracts, not a packaged release.
+- Native `electron-builder` packaging on this machine is untested; `package:local` is the supported working install path
 
 ---
 
@@ -230,4 +270,4 @@ Until those are done, this is a buildable local shell with real backend contract
 
 ## License
 
-MIT, as declared in `package.json`. The repository does not include a `LICENSE` file yet.
+MIT, as declared in `package.json`. See [LICENSE](LICENSE).

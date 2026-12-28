@@ -16,7 +16,9 @@
     "start": "electron .",
     "test": "tsx --test tests/*.test.ts",
     "test:e2e": "tsx tests/e2e-live.ts",
+    "test:smoke": "tsx scripts/smoke-test.ts",
     "dist": "npm run build && electron-builder --linux deb",
+    "package:local": "bash scripts/package-local.sh",
     "install:local": "bash scripts/install-local.sh",
     "test:live": "SOURCE_FORGE_LIVE=1 tsx --test tests/live-acceptance.ts"
   },

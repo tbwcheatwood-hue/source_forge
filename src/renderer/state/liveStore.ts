@@ -32,10 +32,19 @@ export interface LiveSubagentRun {
 
 const EMPTY_SUBAGENT_RUNS: LiveSubagentRun[] = [];
 
+export interface LiveContextUsage {
+  taskId: string;
+  usedTokens: number;
+  windowTokens: number;
+  maxOutputTokens: number;
+  iteration: number;
+}
+
 interface LiveState {
   streams: Record<string, StreamingMessage>;
   previews: Record<string, PreviewSession>;
   subagents: Record<string, LiveSubagentRun[]>;
+  contexts: Record<string, LiveContextUsage>;
 }
 
 /**
@@ -44,7 +53,7 @@ interface LiveState {
  * selector hooks so these updates never re-render App, Sidebar, or CodePanel.
  */
 class LiveStore {
-  private state: LiveState = { streams: {}, previews: {}, subagents: {} };
+  private state: LiveState = { streams: {}, previews: {}, subagents: {}, contexts: {} };
   private listeners = new Set<() => void>();
 
   subscribe = (listener: () => void): (() => void) => {
@@ -104,6 +113,24 @@ class LiveStore {
   getPreview(workspaceId: string | null | undefined): PreviewSession | null {
     if (!workspaceId) return null;
     return this.state.previews[workspaceId] ?? null;
+  }
+
+  setContext(taskId: string, usage: Omit<LiveContextUsage, 'taskId'>): void {
+    this.state = { ...this.state, contexts: { ...this.state.contexts, [taskId]: { ...usage, taskId } } };
+    this.emit();
+  }
+
+  clearContext(taskId: string): void {
+    if (!(taskId in this.state.contexts)) return;
+    const contexts = { ...this.state.contexts };
+    delete contexts[taskId];
+    this.state = { ...this.state, contexts };
+    this.emit();
+  }
+
+  getContext(taskId: string | null | undefined): LiveContextUsage | null {
+    if (!taskId) return null;
+    return this.state.contexts[taskId] ?? null;
   }
 
   // ---- live subagent state (isolated from React controller state) -------
@@ -236,6 +263,14 @@ export function useStreamingMessage(taskId: string | null | undefined): Streamin
   return useSyncExternalStore(
     liveStore.subscribe,
     () => liveStore.getStream(taskId),
+    () => null,
+  );
+}
+
+export function useContextUsage(taskId: string | null | undefined): LiveContextUsage | null {
+  return useSyncExternalStore(
+    liveStore.subscribe,
+    () => liveStore.getContext(taskId),
     () => null,
   );
 }

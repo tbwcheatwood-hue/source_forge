@@ -8,6 +8,7 @@ import type {
   ChatMessage,
   Checkpoint,
   MemoryEntry,
+  MemoryProposal,
   ModelCapabilities,
   ShadowCheckpoint,
   PatchFile,
@@ -23,6 +24,9 @@ import type {
   ToolReceipt,
   TurnCheckpoint,
   TurnCheckpointFile,
+  TaskSearchMatch,
+  TaskSearchResult,
+  VerificationRecord,
   Workspace,
 } from '../shared/contracts';
 import { recoveryState } from '../shared/state';
@@ -195,6 +199,27 @@ const MIGRATIONS: Migration[] = [
         CREATE TABLE IF NOT EXISTS schema_migrations (
           version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL
         );
+      `);
+    },
+  },
+  {
+    version: 6,
+    up: (db) => {
+      const cols = (table: string): Set<string> => {
+        try {
+          return new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Row[]).map((r) => String(r.name)));
+        } catch {
+          return new Set();
+        }
+      };
+      if (!cols('tasks').has('verification_json')) db.exec('ALTER TABLE tasks ADD COLUMN verification_json TEXT;');
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS memory_proposals (
+          id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, task_id TEXT, kind TEXT NOT NULL,
+          title TEXT NOT NULL, content TEXT NOT NULL, provenance TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, decided_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_proposals_ws ON memory_proposals(workspace_id, created_at);
       `);
     },
   },
@@ -433,7 +458,7 @@ export class Store {
     return rows.map((r) => this.taskFromRow(r));
   }
 
-  updateTask(id: string, patch: Partial<{ state: TaskState; error: string | null; verified: boolean | null; llmMessages: unknown[]; plan: string[]; baseRevision: string | null; model: string; provider: string; filesChanged: number; checksPassed: number | null; checksTotal: number | null; mode: TaskMode; agentMode: AgentMode; turnId: string | null; turnStartIndex: number | null }>): void {
+  updateTask(id: string, patch: Partial<{ state: TaskState; error: string | null; verified: boolean | null; llmMessages: unknown[]; plan: string[]; baseRevision: string | null; model: string; provider: string; filesChanged: number; checksPassed: number | null; checksTotal: number | null; mode: TaskMode; agentMode: AgentMode; turnId: string | null; turnStartIndex: number | null; verification: VerificationRecord | null }>): void {
     const sets: string[] = ['updated_at = ?'];
     const vals: (string | number | null)[] = [nowIso()];
     const add = (col: string, val: string | number | null) => {
@@ -455,6 +480,7 @@ export class Store {
     if (patch.agentMode !== undefined) add('agent_mode', patch.agentMode === 'plan' ? 'plan' : 'act');
     if (patch.turnId !== undefined) add('turn_id', patch.turnId);
     if (patch.turnStartIndex !== undefined) add('turn_start_index', patch.turnStartIndex);
+    if (patch.verification !== undefined) add('verification_json', patch.verification ? JSON.stringify(patch.verification) : null);
     vals.push(id);
     this.db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
   }
@@ -476,6 +502,13 @@ export class Store {
   getTaskPlan(taskId: string): string[] {
     const row = this.db.prepare('SELECT plan FROM tasks WHERE id = ?').get(taskId) as Row | undefined;
     return safeJsonParse<string[]>(String(row?.plan ?? '[]'), []);
+  }
+
+  getTaskVerification(taskId: string): VerificationRecord | null {
+    const row = this.db.prepare('SELECT verification_json FROM tasks WHERE id = ?').get(taskId) as Row | undefined;
+    const raw = row?.verification_json;
+    if (typeof raw !== 'string' || !raw) return null;
+    return safeJsonParse<VerificationRecord | null>(raw, null);
   }
 
   getTaskCounts(taskId: string): { checksPassed: number | null; checksTotal: number | null } {
@@ -500,7 +533,7 @@ export class Store {
   deleteTask(id: string): void {
     const rawPaths = (this.db.prepare('SELECT raw_output_path FROM receipts WHERE task_id = ? AND raw_output_path IS NOT NULL').all(id) as { raw_output_path: string | null }[]).map((r) => r.raw_output_path);
     this.transaction(() => {
-      for (const table of ['messages', 'receipts', 'approvals', 'checkpoints', 'turn_checkpoints', 'subagent_runs', 'shadow_checkpoints', 'patches', 'tasks']) {
+      for (const table of ['messages', 'receipts', 'approvals', 'checkpoints', 'turn_checkpoints', 'subagent_runs', 'shadow_checkpoints', 'memory_proposals', 'patches', 'tasks']) {
         const col = table === 'tasks' ? 'id' : table === 'subagent_runs' || table === 'shadow_checkpoints' ? 'conversation_id' : 'task_id';
         this.db.prepare(`DELETE FROM ${table} WHERE ${col} = ?`).run(id);
       }
@@ -998,6 +1031,79 @@ export class Store {
     this.db.prepare('DELETE FROM memory WHERE id = ?').run(id);
   }
 
+  // ---- memory proposals ------------------------------------------------
+  private proposalFromRow(r: Row): MemoryProposal {
+    return {
+      id: String(r.id), workspaceId: String(r.workspace_id), taskId: (r.task_id as string | null) ?? null,
+      kind: String(r.kind) as MemoryProposal['kind'], title: String(r.title), content: String(r.content),
+      provenance: String(r.provenance), status: String(r.status) as MemoryProposal['status'],
+      createdAt: String(r.created_at), decidedAt: (r.decided_at as string | null) ?? null,
+    };
+  }
+
+  listMemoryProposals(workspaceId: string, status: MemoryProposal['status'] | null = 'pending'): MemoryProposal[] {
+    const rows = status
+      ? this.db.prepare('SELECT * FROM memory_proposals WHERE workspace_id = ? AND status = ? ORDER BY created_at DESC').all(workspaceId, status) as Row[]
+      : this.db.prepare('SELECT * FROM memory_proposals WHERE workspace_id = ? ORDER BY created_at DESC').all(workspaceId) as Row[];
+    return rows.map((r) => this.proposalFromRow(r));
+  }
+
+  getMemoryProposal(id: string): MemoryProposal | null {
+    const row = this.db.prepare('SELECT * FROM memory_proposals WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.proposalFromRow(row) : null;
+  }
+
+  upsertMemoryProposal(input: { id: string; workspaceId: string; taskId: string | null; kind: MemoryProposal['kind']; title: string; content: string; provenance: string }): MemoryProposal {
+    const existing = this.db.prepare("SELECT * FROM memory_proposals WHERE workspace_id = ? AND provenance = ? AND status = 'pending'").get(input.workspaceId, input.provenance) as Row | undefined;
+    if (existing) {
+      this.db.prepare('UPDATE memory_proposals SET kind = ?, title = ?, content = ?, created_at = ? WHERE id = ?').run(input.kind, input.title, input.content, nowIso(), String(existing.id));
+      return this.getMemoryProposal(String(existing.id))!;
+    }
+    this.db.prepare("INSERT INTO memory_proposals(id, workspace_id, task_id, kind, title, content, provenance, status, created_at, decided_at) VALUES(?,?,?,?,?,?,?,'pending',?,NULL)")
+      .run(input.id, input.workspaceId, input.taskId, input.kind, input.title, input.content, input.provenance, nowIso());
+    return this.getMemoryProposal(input.id)!;
+  }
+
+  decideMemoryProposal(id: string, status: 'accepted' | 'dismissed'): MemoryProposal {
+    const proposal = this.getMemoryProposal(id);
+    if (!proposal) throw new Error('Memory proposal not found.');
+    if (proposal.status !== 'pending') return proposal;
+    this.db.prepare('UPDATE memory_proposals SET status = ?, decided_at = ? WHERE id = ?').run(status, nowIso(), id);
+    return this.getMemoryProposal(id)!;
+  }
+
+  // ---- task history search ---------------------------------------------
+  private likePattern(query: string): string {
+    return `%${query.toLowerCase().replace(/[\\%_]/g, (m) => `\\${m}`)}%`;
+  }
+
+  searchTasks(workspaceId: string, query: string, limit = 20): TaskSearchResult[] {
+    const q = query.trim();
+    if (q.length < 2) return [];
+    const pattern = this.likePattern(q);
+    const cap = Math.max(1, Math.min(50, Math.floor(limit) || 20));
+    const rows = this.db.prepare(`
+      SELECT * FROM tasks WHERE workspace_id = ? AND (
+        lower(goal) LIKE ? ESCAPE '\\'
+        OR id IN (SELECT task_id FROM messages WHERE lower(content) LIKE ? ESCAPE '\\')
+        OR id IN (SELECT task_id FROM approvals WHERE lower(summary) LIKE ? ESCAPE '\\' OR lower(COALESCE(command, '')) LIKE ? ESCAPE '\\')
+        OR id IN (SELECT task_id FROM receipts WHERE lower(summary) LIKE ? ESCAPE '\\' OR lower(COALESCE(result_json, '')) LIKE ? ESCAPE '\\')
+      ) ORDER BY updated_at DESC LIMIT ?`).all(workspaceId, pattern, pattern, pattern, pattern, pattern, pattern, cap) as Row[];
+    return rows.map((row) => {
+      const taskId = String(row.id);
+      const matches: TaskSearchMatch[] = [];
+      const goal = String(row.goal ?? '');
+      if (goal.toLowerCase().includes(q.toLowerCase())) matches.push({ type: 'goal', text: goal.slice(0, 240), at: String(row.created_at) });
+      const msgRows = this.db.prepare("SELECT content, created_at FROM messages WHERE task_id = ? AND lower(content) LIKE ? ESCAPE '\\' ORDER BY seq LIMIT 2").all(taskId, pattern) as Row[];
+      for (const m of msgRows) matches.push({ type: 'message', text: String(m.content ?? '').replace(/\s+/g, ' ').slice(0, 240), at: String(m.created_at) });
+      const apprRows = this.db.prepare("SELECT summary, COALESCE(command, '') AS command, created_at FROM approvals WHERE task_id = ? AND (lower(summary) LIKE ? ESCAPE '\\' OR lower(COALESCE(command, '')) LIKE ? ESCAPE '\\') ORDER BY seq LIMIT 1").all(taskId, pattern, pattern) as Row[];
+      for (const a of apprRows) matches.push({ type: 'approval', text: `${String(a.summary ?? '')}${a.command ? ` · ${String(a.command)}` : ''}`.slice(0, 240), at: String(a.created_at) });
+      const rcptRows = this.db.prepare("SELECT summary, started_at FROM receipts WHERE task_id = ? AND (lower(summary) LIKE ? ESCAPE '\\' OR lower(COALESCE(result_json, '')) LIKE ? ESCAPE '\\') ORDER BY seq LIMIT 1").all(taskId, pattern, pattern) as Row[];
+      for (const r of rcptRows) matches.push({ type: 'receipt', text: String(r.summary ?? '').slice(0, 240), at: String(r.started_at) });
+      return { task: this.taskFromRow(row), matches: matches.slice(0, 5) };
+    });
+  }
+
   // ---- capabilities -----------------------------------------------------
   saveCapabilities(cap: ModelCapabilities): void {
     this.db
@@ -1050,6 +1156,7 @@ export class Store {
       turnCheckpoints: this.listTurnCheckpoints(taskId),
       subagentRuns: this.listSubagentRuns(taskId),
       plan: this.getTaskPlan(taskId),
+      verification: this.getTaskVerification(taskId),
     };
   }
 }

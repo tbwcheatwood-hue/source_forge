@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, ArrowRight, BookOpen, CheckCircle2, ChevronDown, ChevronUp, CircleStop, Clock3, Code2, FileCode2, FileText, FlaskConical, History,
+  AlertTriangle, ArrowRight, BookOpen, CheckCircle2, ChevronDown, ChevronUp, CircleStop, Clock3, Code2, FileCode2, FileDown, FileText, FlaskConical, History,
   ImagePlus, Info, ListChecks, LoaderCircle, MessageSquare, Paperclip, Pause, Play, Plus, RotateCcw, Send, ShieldAlert, ShieldCheck, ShieldX,
   Sparkles, Trash2, X, XCircle,
 } from 'lucide-react';
@@ -11,7 +11,7 @@ import { capIsToolReady, cleanError, clockTime, modeLabel, relativeTime, truncat
 import type { Controller } from '../state/useController';
 import type { RewindScope } from '../../shared/contracts';
 import { formatPickedElementContext } from '../../shared/previewPicker';
-import { useStreamingMessage, useSubagentRuns, type LiveSubagentRun, type StreamingMessage } from '../state/liveStore';
+import { useContextUsage, useStreamingMessage, useSubagentRuns, type LiveSubagentRun, type StreamingMessage } from '../state/liveStore';
 import { BrandMark } from './Brand';
 
 function MarkdownLite({ text }: { text: string }) {
@@ -353,11 +353,12 @@ function Timeline({ detail, running, streaming, turnCheckpoints, onRewind, rewin
 }
 
 export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
-  const { workspace, detail, activeTaskId, tasks, currentCap, currentProvider, currentModel, bridge, runningTask, hasPendingApproval, probeRunning, pendingApproval, queuedPrompt, agentMode, pickedElement, openTabs } = ctrl;
-  const { selectTask, newTask, sendTask, pauseTask, stopTask, resumeTask, reconcileTask, removeTask, attachActiveFile, attachImage, probeSelectedModel, retryBridge, rewindTask, clearQueuedPrompt, toast, setAgentMode } = ctrl.actions;
+  const { workspace, detail, activeTaskId, tasks, currentCap, currentProvider, currentModel, bridge, runningTask, hasPendingApproval, probeRunning, pendingApproval, queuedPrompt, agentMode, pickedElement, openTabs, verificationGate } = ctrl;
+  const { selectTask, newTask, sendTask, pauseTask, stopTask, resumeTask, reconcileTask, removeTask, attachActiveFile, attachImage, probeSelectedModel, retryBridge, rewindTask, clearQueuedPrompt, toast, setAgentMode, verifyTask, exportTask } = ctrl.actions;
   const { setPickedElement } = ctrl.setters;
   const streaming = useStreamingMessage(detail?.task.id ?? null);
   const liveSubagents = useSubagentRuns(detail?.task.id ?? null);
+  const liveContext = useContextUsage(activeTaskId);
   const { setSettingsOpen, setSettingsTab, setTab } = ctrl.setters;
   const [input, setInput] = useState('');
   const [mode, setMode] = useState<TaskMode>('ask');
@@ -367,6 +368,7 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
   const [attachBusy, setAttachBusy] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [rewinding, setRewinding] = useState(false);
+  const [verifyBusy, setVerifyBusy] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const historyRef = useRef<HTMLDivElement>(null);
@@ -475,6 +477,15 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
     }
   };
 
+  const runVerificationGate = async (operation?: string) => {
+    setVerifyBusy(true);
+    try {
+      await verifyTask(operation);
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
   const resizeTextarea = () => {
     const el = textareaRef.current;
     if (!el) return;
@@ -555,6 +566,7 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
             </span>
           )}
           <button type="button" className="icon-btn small" onClick={() => setHistoryOpen((v) => !v)} title="Task history" disabled={!workspace}><History size={16} /></button>
+          <button type="button" className="icon-btn small" onClick={() => void exportTask()} title="Export this task record (secrets redacted)" disabled={!detail}><FileDown size={16} /></button>
           <button type="button" className="icon-btn small" onClick={newTask} title="Start a new task" disabled={!workspace || runningTask || hasPendingApproval}><Plus size={17} /></button>
           {historyOpen && (
             <div className="dropdown history-menu">
@@ -575,6 +587,26 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
           <span className={`task-state-chip ${state ?? 'ready'}`}><span className={`task-dot ${runningTask ? 'run' : state === 'completed' ? 'ok' : state === 'failed' || state === 'outcome_unknown' ? 'err' : 'idle'}`} />{state === 'ready' ? 'Ready' : state === 'inspecting' ? 'Inspecting project' : state === 'planning' ? 'Planning' : state === 'executing' ? 'Executing' : state === 'waiting_for_approval' ? 'Waiting for approval' : state === 'running_checks' ? 'Running checks' : state === 'reconnecting' ? 'Reconnecting' : state === 'paused' ? 'Paused' : state === 'completed' ? 'Completed' : state === 'failed' ? 'Failed' : state === 'cancelled' ? 'Cancelled' : 'Outcome unknown'}</span>
           <span className="mode-chip">{modeLabel(detail.task.mode)}</span>
           <span className="model-chip" title={`${currentProvider === 'lmstudio' ? 'LM Studio' : 'Temu Borg'} · ${detail.task.model}`}>{truncate(detail.task.model, 24)}</span>
+        </div>
+      )}
+
+      {detail && verificationGate && detail.task.mode === 'build' && (
+        <div className={`verify-bar ${detail.verification ? (detail.verification.status === 'passed' ? 'passed' : 'failed') : 'idle'}`}>
+          <FlaskConical size={13} />
+          <span className="verify-gate-text" title={verificationGate.reason}>
+            Verify gate: <strong>{verificationGate.operation || 'none'}</strong>
+            {verificationGate.command ? <span className="mono muted"> · {truncate(verificationGate.command, 34)}</span> : null}
+          </span>
+          {detail.verification && <span className={`badge ${detail.verification.status === 'passed' ? 'green' : 'red'}`}>{detail.verification.status}</span>}
+          <button
+            type="button"
+            className="text-btn"
+            disabled={!verificationGate.operation || runningTask || verifyBusy}
+            title={verificationGate.operation ? `Run the real ${verificationGate.operation} check now` : verificationGate.reason}
+            onClick={() => void runVerificationGate()}
+          >
+            {verifyBusy ? 'Running…' : detail.verification ? 'Run again' : 'Run check'}
+          </button>
         </div>
       )}
 
@@ -649,8 +681,14 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
                 <div><strong>Cancelled by you</strong><span>Applied changes and tool receipts remain for review. You can undo patches in Changes or resume with a new instruction.</span></div>
               </div>
             )}
+            {detail.verification && (
+              <details className="verify-output">
+                <summary>{detail.verification.operation} {detail.verification.status} · exit {detail.verification.exitCode ?? '—'} · {detail.verification.summary}</summary>
+                <pre>{truncate(detail.verification.output, 6000)}</pre>
+              </details>
+            )}
             {state === 'completed' && detail.task.verified === true && (
-              <div className="banner green"><ShieldCheck size={16} /><div><strong>Verified</strong><span>A project check passed after the last edit. Preview is not launched automatically: press Run to launch the app.</span></div></div>
+              <div className="banner green"><ShieldCheck size={16} /><div><strong>Verified</strong><span>The {verificationGate?.operation ?? 'project'} verification gate passed after the last edit. Preview is not launched automatically: press Run to launch the app.</span></div></div>
             )}
             {state === 'completed' && detail.task.verified === false && (
               <div className="banner amber"><AlertTriangle size={16} /><div><strong>Completed without a passing verification</strong><span>The agent stopped while a check was failing or unverified. Read the real check output before trusting the change.</span></div></div>
@@ -755,7 +793,7 @@ export function ConversationPanel({ ctrl }: { ctrl: Controller }) {
           </div>
         </div>
         <div className="composer-foot">
-          <span>{mode === 'build' ? 'Build' : mode === 'plan' ? 'Plan' : 'Ask'} · {agentMode === 'plan' ? 'Plan (read-only)' : 'Act'} · {mode === 'build' && agentMode === 'act' ? 'edits require approval' : 'read-only tools'}</span>
+          <span>{mode === 'build' ? 'Build' : mode === 'plan' ? 'Plan' : 'Ask'} · {agentMode === 'plan' ? 'Plan (read-only)' : 'Act'} · {mode === 'build' && agentMode === 'act' ? 'edits require approval' : 'read-only tools'}{liveContext ? ` · context ${Math.round((liveContext.usedTokens / Math.max(1, liveContext.windowTokens)) * 100)}%` : ''}</span>
           <span>{!toolReady ? 'Chat only (no verified tools)' : bridge.state === 'connected' ? (bridge.readOnly ? 'Bridge read-only' : 'Bridge coding mode') : 'Bridge offline'} · {currentProvider === 'lmstudio' ? 'LM Studio' : 'Temu Borg'}</span>
         </div>
       </div>

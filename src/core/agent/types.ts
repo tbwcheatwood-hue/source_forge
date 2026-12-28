@@ -37,6 +37,7 @@ export interface ToolOutcome {
   stderr?: string | null;
   suspicious?: boolean;
   rawOutputPath?: string | null;
+  command?: string | null;
 }
 
 export interface ToolContext {

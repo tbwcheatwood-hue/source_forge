@@ -10,6 +10,7 @@ import { newId, nowIso, sha256 } from '../util';
 import { restoreTurnCheckpoint } from '../checkpoints';
 import { discoverSkills, loadSkillContent, parseSkillTrigger } from '../skills';
 import { restoreShadowCheckpoint, shadowChangedPaths } from '../shadowGit';
+import { detectVerificationGate } from '../verification';
 import type { BridgeElicitation } from '../mcp';
 import { repairChatHistory, type LlmMessage } from '../providers';
 import { ApprovalCoordinator } from './approvals';
@@ -227,8 +228,62 @@ export class AgentService {
     this.subagents.cancelActive();
   }
 
-  async resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny' }): Promise<void> {
+  async resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny'; rememberForSession?: boolean }): Promise<void> {
     await this.approvals.resolveApproval(input);
+  }
+
+  /** Clear in-memory session approvals (called when a project closes). */
+  clearSessionApprovals(workspaceId?: string): void {
+    this.approvals.clearSessionRules(workspaceId);
+  }
+
+  /**
+   * Operator-triggered verification gate. Runs one real project check through the Bridge
+   * without starting a model turn. Only the detected gate operation can set verified=true.
+   */
+  async verifyTask(taskId: string, requestedOperation?: string): Promise<TaskDetail> {
+    const { store, getWorkspace, getSettings } = this.deps;
+    const task = store.getTask(taskId);
+    if (!task) throw new Error('Task not found.');
+    if (this.runs.has(taskId)) throw new Error('Stop the running task before running a verification check.');
+    const workspace = getWorkspace(task.workspaceId);
+    if (!workspace) throw new Error('The project is not open. Reopen it before running a verification check.');
+    const settings = getSettings();
+    const gate = detectVerificationGate(workspace, settings.bridge.allowedOperations);
+    const operation = typeof requestedOperation === 'string' && requestedOperation.trim() ? requestedOperation.trim() : gate.operation;
+    if (!operation) throw new Error(gate.reason || 'No verification operation is available for this project.');
+    const status = this.deps.bridge.getStatus(workspace.id);
+    if (!settings.bridge.writeEnabled || status.readOnly || !status.codingMode || status.killSwitch || status.state !== 'connected') {
+      throw new Error('Bridge execution is off, read-only or not connected. Enable Bridge writes and connect it before running a verification check.');
+    }
+    this.assertWorkspaceFree(workspace.id, taskId);
+    const previousState = task.state;
+    const run: ActiveRun = { abort: new AbortController(), stopReason: null };
+    this.runs.set(taskId, run);
+    this.workspaceOwners.set(workspace.id, taskId);
+    try {
+      const { outcome } = await this.tools.runOperatorCheck(task, workspace, operation, run);
+      const verifiedNow = outcome.exitCode !== undefined ? (outcome.ok ? true : false) : task.verified;
+      const runs = store.listReceipts(taskId).filter((r) => r.toolName === 'run_check' && ['ok', 'error'].includes(r.status) && r.exitCode !== null);
+      store.updateTask(taskId, {
+        state: previousState === 'running_checks' ? 'completed' : previousState,
+        verified: gate.operation && operation === gate.operation ? verifiedNow : task.verified,
+        checksPassed: runs.filter((r) => r.exitCode === 0).length,
+        checksTotal: runs.length,
+        error: outcome.ok ? (previousState === 'failed' ? null : task.error) : task.error,
+      });
+      this.emitTask(taskId);
+      this.emitDetail(taskId);
+      this.deps.emit({ type: 'toast', level: outcome.ok ? 'success' : 'error', message: outcome.summary });
+    } finally {
+      if (store.getTask(taskId)?.state === 'running_checks') {
+        store.updateTask(taskId, { state: previousState === 'running_checks' ? 'completed' : previousState });
+        this.emitTask(taskId);
+      }
+      if (this.runs.get(taskId) === run) this.runs.delete(taskId);
+      if (this.workspaceOwners.get(workspace.id) === taskId) this.workspaceOwners.delete(workspace.id);
+    }
+    return store.getTaskDetail(taskId)!;
   }
 
   async handleElicitation(workspaceId: string, request: BridgeElicitation): Promise<{ action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }> {

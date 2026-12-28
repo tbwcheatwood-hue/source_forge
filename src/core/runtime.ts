@@ -4,8 +4,8 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type {
-  AppEvent, AppSettings, ApprovalRules, Bootstrap, MemoryEntry, PreviewSession, RewindResult, RewindScope,
-  AgentMode, ToolchainInfo, Workspace,
+  AppEvent, AppSettings, ApprovalRules, Bootstrap, McpControl, MemoryEntry, MemoryProposal, PreviewSession, RewindResult, RewindScope,
+  AgentMode, TaskExport, TaskSearchResult, ToolchainInfo, VerificationGate, Workspace,
 } from '../shared/contracts';
 import { AgentService } from './agent';
 import { recoverTurnCheckpointJournals } from './checkpoints';
@@ -18,6 +18,8 @@ import { ProviderService } from './providers';
 import { defaultApprovalRules, summarizeProjectConfig } from './projectConfig';
 import { decodeSettingsFromStorage, defaultSettings, deepMerge, encodeSettingsForStorage, isRecord, sanitizeSettings } from './settings';
 import { discoverSkills, summaryOfSkill } from './skills';
+import { buildTaskExport } from './export';
+import { detectVerificationGate } from './verification';
 import { clamp, createSerialQueue, dataDir, defaultProjectsDir, isDirectory, kindFromMarkers, newId, nowIso, redactSecrets, resolveHomePath, safePathEnv, setDataDirOverride, sha256 } from './util';
 import type { SkillSummary } from '../shared/contracts';
 
@@ -176,6 +178,19 @@ export class CoreRuntime {
     const ws = this.activeWorkspace();
     if (bridgeChanged && ws) await this.connectBridge(ws.id);
     this.emit({ type: 'bridge:status', status: ws ? this.bridge.getStatus(ws.id) : this.bridge.getStatus() });
+    // When the selected model or endpoint changes, run a real tool-use probe automatically if it was never tested.
+    const activeKind = next.provider;
+    const activeModel = next.providers[activeKind].model;
+    const modelOrEndpointChanged = previous.provider !== next.provider
+      || previous.providers[activeKind].model !== activeModel
+      || previous.providers[activeKind].baseUrl !== next.providers[activeKind].baseUrl;
+    if (activeModel && modelOrEndpointChanged && !this.store.getCapabilities(activeKind, activeModel)?.checked) {
+      const probeKind = activeKind;
+      const probeModel = activeModel;
+      void this.providers.probeModel(probeKind, probeModel).then((cap) => {
+        this.emit({ type: 'capabilities:update', capability: cap, workspaceId: this.activeWorkspace()?.id });
+      }).catch(() => undefined);
+    }
     return this.redactSettings(this.settings);
   }
 
@@ -253,6 +268,7 @@ export class CoreRuntime {
     for (const term of this.terminals.list(ws.id)) await this.terminals.close(term.id);
     this.lsp.disposeWorkspace(ws.path);
     this.bridge.disconnect(ws.id);
+    this.agents.clearSessionApprovals(ws.id);
     this.store.setMeta('activeWorkspaceId', null);
   }
 
@@ -291,6 +307,129 @@ export class CoreRuntime {
 
   mcpConfig(workspaceId: string) {
     return getWorkspaceMcpConfig(this.store, this.requireWorkspace(workspaceId));
+  }
+
+  mcpControl(workspaceId: string): McpControl {
+    const ws = this.requireWorkspace(workspaceId);
+    const config = getWorkspaceMcpConfig(this.store, ws);
+    const raw = this.store.getJsonMeta<string[]>(`mcp-disabled:${ws.id}`, []);
+    const disabled = Array.isArray(raw) ? raw.map(String) : [];
+    let tools: McpControl['tools'] = [];
+    try {
+      tools = this.bridge.tools(ws.id).map((t) => ({
+        name: t.name,
+        description: String(t.description ?? '').slice(0, 240),
+        server: 'bridge',
+        readOnly: Boolean(t.readOnly),
+        enabled: !disabled.includes(t.name),
+      }));
+    } catch {
+      /* Bridge may be disconnected; the configured servers still show */
+    }
+    return { config, tools, disabled };
+  }
+
+  setMcpToolEnabled(workspaceId: string, rawName: string, enabled: boolean): McpControl {
+    const ws = this.requireWorkspace(workspaceId);
+    const name = typeof rawName === 'string' ? rawName.trim().slice(0, 160) : '';
+    if (!name) throw new Error('Choose an MCP tool.');
+    const current = new Set(this.store.getJsonMeta<string[]>(`mcp-disabled:${ws.id}`, []).map(String));
+    if (enabled) current.delete(name);
+    else current.add(name);
+    this.store.setMeta(`mcp-disabled:${ws.id}`, JSON.stringify(Array.from(current).sort()));
+    return this.mcpControl(ws.id);
+  }
+
+  // ---- Git actions -----------------------------------------------------
+  async gitBranches(workspaceId: string) {
+    return this.git.branches(this.requireWorkspace(workspaceId));
+  }
+
+  async gitStage(workspaceId: string, paths: string[]) {
+    return this.git.stage(this.requireWorkspace(workspaceId), paths);
+  }
+
+  async gitUnstage(workspaceId: string, paths: string[]) {
+    return this.git.unstage(this.requireWorkspace(workspaceId), paths);
+  }
+
+  async gitCommit(workspaceId: string, message: string) {
+    return this.git.commit(this.requireWorkspace(workspaceId), message);
+  }
+
+  async gitDiscard(workspaceId: string, rel: string) {
+    const ws = this.requireWorkspace(workspaceId);
+    const target = this.files.resolveInWorkspace(ws, rel);
+    const lock = this.files.isPathLocked(ws.id, target.rel, true);
+    if (lock) return { ok: false, message: `FILE_LOCKED: ${lock} is locked by the user. Nothing was reverted.`, status: await this.git.status(ws) };
+    const result = await this.git.discard(ws, target.rel);
+    if (result.ok) this.emit({ type: 'file:changed', workspaceId: ws.id, paths: [target.rel] });
+    return result;
+  }
+
+  private async afterBranchChange(ws: Workspace, result: Awaited<ReturnType<GitService['createBranch']>>) {
+    if (result.ok) {
+      const branch = await this.git.currentBranch(ws);
+      this.store.setMeta(`branch:${ws.id}`, branch);
+      this.emit({ type: 'changes:update', workspaceId: ws.id });
+    }
+    return result;
+  }
+
+  async gitCreateBranch(workspaceId: string, name: string) {
+    const ws = this.requireWorkspace(workspaceId);
+    return this.afterBranchChange(ws, await this.git.createBranch(ws, name));
+  }
+
+  async gitCheckoutBranch(workspaceId: string, name: string) {
+    const ws = this.requireWorkspace(workspaceId);
+    return this.afterBranchChange(ws, await this.git.checkoutBranch(ws, name));
+  }
+
+  // ---- verification gate ------------------------------------------------
+  verificationGate(workspaceId: string): VerificationGate {
+    const ws = this.requireWorkspace(workspaceId);
+    return detectVerificationGate(ws, this.settings.bridge.allowedOperations);
+  }
+
+  // ---- task history -----------------------------------------------------
+  searchTasks(workspaceId: string, query: string): TaskSearchResult[] {
+    const ws = this.requireWorkspace(workspaceId);
+    return this.store.searchTasks(ws.id, String(query ?? '')).map((result) => ({
+      ...result,
+      matches: result.matches.map((m) => ({ ...m, text: redactSecrets(m.text) })),
+    }));
+  }
+
+  exportTask(taskId: string): TaskExport {
+    const detail = this.store.getTaskDetail(String(taskId ?? ''));
+    if (!detail) throw new Error('Task not found.');
+    return buildTaskExport(detail);
+  }
+
+  // ---- memory proposals -------------------------------------------------
+  listMemoryProposals(workspaceId: string): MemoryProposal[] {
+    return this.store.listMemoryProposals(this.requireWorkspace(workspaceId).id, 'pending');
+  }
+
+  acceptMemoryProposal(id: string): MemoryProposal {
+    const proposal = this.store.getMemoryProposal(String(id ?? ''));
+    if (!proposal) throw new Error('Memory proposal not found.');
+    if (proposal.status !== 'pending') return proposal;
+    const existing = this.store.listMemory(proposal.workspaceId).find((m) => m.provenance === proposal.provenance);
+    if (!existing) {
+      this.addMemory({
+        workspaceId: proposal.workspaceId, kind: proposal.kind, title: proposal.title, content: proposal.content,
+        provenance: proposal.provenance,
+      });
+    }
+    return this.store.decideMemoryProposal(proposal.id, 'accepted');
+  }
+
+  dismissMemoryProposal(id: string): MemoryProposal {
+    const proposal = this.store.getMemoryProposal(String(id ?? ''));
+    if (!proposal) throw new Error('Memory proposal not found.');
+    return this.store.decideMemoryProposal(proposal.id, 'dismissed');
   }
 
   trustMcp(workspaceId: string) {

@@ -130,9 +130,9 @@ describe('Architecture upgrade: headless core and SQLite WAL', { concurrency: 1 
         const mode = raw.prepare('PRAGMA journal_mode;').get() as { journal_mode: string };
         const version = raw.prepare('PRAGMA user_version;').get() as { user_version: number };
         assert.equal(String(mode.journal_mode).toLowerCase(), 'wal');
-        assert.equal(Number(version.user_version), 5);
+        assert.equal(Number(version.user_version), 6);
         const migrations = raw.prepare('SELECT version FROM schema_migrations ORDER BY version').all() as { version: number }[];
-        assert.deepEqual(migrations.map((m) => Number(m.version)), [1, 2, 3, 4, 5]);
+        assert.deepEqual(migrations.map((m) => Number(m.version)), [1, 2, 3, 4, 5, 6]);
         const tables = new Set((raw.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((r) => r.name));
         assert.ok(tables.has('locked_files'));
         assert.ok(tables.has('shadow_checkpoints'));

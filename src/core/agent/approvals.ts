@@ -2,7 +2,7 @@ import type {
   AppEvent, ApprovalRequest, ApprovalRules, ToolReceipt,
 } from '../../shared/contracts';
 import type { Store } from '../db';
-import { argsHash, newId, nowIso } from '../util';
+import { argsHash, newId, nowIso, redactSecrets } from '../util';
 import type { BridgeElicitation } from '../mcp';
 
 /**
@@ -114,8 +114,27 @@ export function resolveApprovalRules(store: Store, workspace: { id: string; path
 
 export class ApprovalCoordinator {
   private waiters = new Map<string, (approved: boolean) => void>();
+  /** Session-only allow rules: workspace id -> set of keys (path or command). Cleared on app restart. */
+  private sessionAllows = new Map<string, Set<string>>();
+  private approvalSessionKeys = new Map<string, { workspaceId: string; key: string }>();
 
   constructor(private deps: { store: Store; emit: (event: AppEvent) => void }) {}
+
+  isSessionAllowed(workspaceId: string, key: string): boolean {
+    return this.sessionAllows.get(workspaceId)?.has(key) === true;
+  }
+
+  allowForSession(workspaceId: string, key: string): void {
+    if (!workspaceId || !key) return;
+    const set = this.sessionAllows.get(workspaceId) ?? new Set<string>();
+    set.add(key);
+    this.sessionAllows.set(workspaceId, set);
+  }
+
+  clearSessionRules(workspaceId?: string): void {
+    if (workspaceId) this.sessionAllows.delete(workspaceId);
+    else this.sessionAllows.clear();
+  }
 
   private emitTaskAndDetail(taskId: string): void {
     const task = this.deps.store.getTask(taskId);
@@ -135,17 +154,28 @@ export class ApprovalCoordinator {
     receipt: ToolReceipt;
     approval: ApprovalRequest;
     run: { stopReason: 'pause' | 'stop' | null };
+    /** Session rule to add if the operator chooses "Allow for this session". */
+    sessionKey?: string | null;
   }): Promise<boolean> {
     const { store, emit } = this.deps;
-    const { taskId, receipt, approval, run } = input;
+    const { taskId, receipt, approval, run, sessionKey } = input;
+    // Stored copies are redacted for display and history. Execution inputs are kept separately and bound by argsHash.
+    const safeApproval: ApprovalRequest = {
+      ...approval,
+      argumentsJson: redactSecrets(approval.argumentsJson),
+      summary: redactSecrets(approval.summary),
+      command: approval.command ? redactSecrets(approval.command) : null,
+      files: approval.files.map((f) => ({ ...f, ...(f.diff ? { diff: redactSecrets(f.diff) } : {}) })),
+    };
+    if (sessionKey) this.approvalSessionKeys.set(approval.id, { workspaceId: approval.workspaceId, key: sessionKey });
     // Register the waiter before emitting approval:new so an immediate decision is never lost.
     const decision = this.waitForApproval(approval);
-    store.createApproval(approval);
+    store.createApproval(safeApproval);
     store.updateReceipt(receipt.id, { approvalId: approval.id, status: 'pending_approval' });
     receipt.approvalId = approval.id;
     receipt.status = 'pending_approval';
     store.updateTask(taskId, { state: 'waiting_for_approval', error: null });
-    emit({ type: 'approval:new', approval, taskId });
+    emit({ type: 'approval:new', approval: safeApproval, taskId });
     this.emitTaskAndDetail(taskId);
     const approved = await decision;
     if (run.stopReason) return false;
@@ -159,12 +189,17 @@ export class ApprovalCoordinator {
     return approved;
   }
 
-  async resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny' }): Promise<void> {
+  async resolveApproval(input: { approvalId: string; decision: 'approve' | 'deny'; rememberForSession?: boolean }): Promise<void> {
     const { store } = this.deps;
     const approval = store.getApproval(input.approvalId);
     if (!approval) throw new Error('Approval request not found.');
     if (approval.status !== 'pending') throw new Error(`This approval is already ${approval.status}.`);
     const decision = input.decision === 'approve' ? 'approved' : 'denied';
+    if (decision === 'approved' && input.rememberForSession) {
+      const entry = this.approvalSessionKeys.get(approval.id);
+      if (entry) this.allowForSession(entry.workspaceId, entry.key);
+    }
+    this.approvalSessionKeys.delete(approval.id);
     store.decideApproval(approval.id, decision);
     const waiter = this.waiters.get(approval.id);
     this.waiters.delete(approval.id);
@@ -179,6 +214,7 @@ export class ApprovalCoordinator {
     for (const approval of store.listApprovals(taskId)) {
       if (approval.status !== 'pending') continue;
       store.decideApproval(approval.id, 'expired');
+      this.approvalSessionKeys.delete(approval.id);
       const waiter = this.waiters.get(approval.id);
       this.waiters.delete(approval.id);
       this.deps.emit({ type: 'approval:resolved', approvalId: approval.id, approvalStatus: 'expired', taskId });
@@ -206,6 +242,8 @@ export class ApprovalCoordinator {
       workspaceId, workspacePath: taskProjectRoot, summary: `Bridge requests operator confirmation: ${request.message.slice(0, 300)}`,
       risk: 'external', files: [], command: null, createdAt: nowIso(), decidedAt: null, status: 'pending',
     };
+    approval.summary = redactSecrets(approval.summary);
+    approval.argumentsJson = redactSecrets(approval.argumentsJson);
     // Register the waiter before emitting approval:new so an immediate decision is never lost.
     const decision = this.waitForApproval(approval);
     store.createApproval(approval);
